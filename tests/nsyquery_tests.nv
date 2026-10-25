@@ -271,7 +271,7 @@ fn test_the_walk_descends_into_an_interpolation_hole() [io]
     // passes silently did less work than the program asked for.
     let src = nsytoken.source("fn f()\n    let s = \"n=\${g(1)}\"\n")
     var v = NsytCounter { exprs: 0, names: 0 }
-    nsyvisit.walk_tree(v, nsyparse.parse(src).tree)
+    nsyvisit.walk_tree(var v, nsyparse.parse(src).tree)
     test.assert(v.exprs >= 3)
     test.case("and the name inside the hole was reported")
     test.assert(v.names >= 1)
@@ -280,7 +280,7 @@ fn test_the_walk_descends_into_an_interpolation_hole() [io]
 fn test_a_pruned_subtree_is_not_descended() [io]
     let src = nsytoken.source("fn f()\n    let s = 1 + 2 + 3\n")
     var all = NsytCounter { exprs: 0, names: 0 }
-    nsyvisit.walk_tree(all, nsyparse.parse(src).tree)
+    nsyvisit.walk_tree(var all, nsyparse.parse(src).tree)
     test.assert(all.exprs > 1)
 
 // ── the rest of the walkers, and the structure as data ──────────────
@@ -292,18 +292,18 @@ fn test_every_walker_entry_point_takes_the_same_visitor() [io]
     let src = nsytoken.source("fn f(a: Int)\n    let b = a + 1\n")
     let tree = nsyparse.parse(src).tree
     var d = NsytCounter { exprs: 0, names: 0 }
-    nsyvisit.walk_decl(d, tree.decls[0])
+    nsyvisit.walk_decl(var d, tree.decls[0])
     test.assert(d.exprs > 0)
     match tree.decls[0].kind
         NsyDcFn(f) =>
             var b = NsytCounter { exprs: 0, names: 0 }
-            nsyvisit.walk_stmts(b, f.body)
+            nsyvisit.walk_stmts(var b, f.body)
             test.assert(b.exprs > 0)
             var s = NsytCounter { exprs: 0, names: 0 }
-            nsyvisit.walk_stmt(s, f.body[0])
+            nsyvisit.walk_stmt(var s, f.body[0])
             test.assert(s.exprs > 0)
             var t = NsytCounter { exprs: 0, names: 0 }
-            nsyvisit.walk_type(t, f.params[0].ty)
+            nsyvisit.walk_type(var t, f.params[0].ty)
             test.assert_eq(t.exprs, 0)
         _          =>
             test.fail("the first declaration was not a fn")
@@ -312,7 +312,7 @@ fn test_every_walker_entry_point_takes_the_same_visitor() [io]
 fn test_walking_an_expression_and_a_pattern_on_their_own() [io]
     let e_src = nsytoken.source("a + b * c")
     var e = NsytCounter { exprs: 0, names: 0 }
-    nsyvisit.walk_expr(e, nsyparse.parse_expr(e_src, nsylex.lex(e_src)).expr)
+    nsyvisit.walk_expr(var e, nsyparse.parse_expr(e_src, nsylex.lex(e_src)).expr)
     test.assert(e.exprs >= 5)
     let p_src = nsytoken.source("fn f()\n    match x\n        Some(v) =>\n            pass\n")
     match nsyparse.parse(p_src).tree.decls[0].kind
@@ -322,7 +322,7 @@ fn test_walking_an_expression_and_a_pattern_on_their_own() [io]
                     match value.kind
                         NsyExMatch(m) =>
                             var p = NsytCounter { exprs: 0, names: 0 }
-                            nsyvisit.walk_pat(p, m.arms[0].pat)
+                            nsyvisit.walk_pat(var p, m.arms[0].pat)
                             test.assert(p.names >= 1)
                         _             =>
                             test.fail("the statement was not a match")
@@ -348,7 +348,7 @@ fn test_the_rewriter_reaches_every_expression_and_changes_nothing() [io]
     let toks = nsylex.lex(src)
     let tree = nsyparse.parse_tokens(src, toks).tree
     var r = NsytIdentity { seen: 0 }
-    let out = nsyvisit.rewrite_tree(r, tree)
+    let out = nsyvisit.rewrite_tree(var r, tree)
     test.assert(r.seen >= 3)
     test.assert_eq(nsyprint.to_source(src, toks, out, nsyprint.canonical()), text)
 
@@ -357,18 +357,18 @@ fn test_the_rewriter_has_the_same_entry_points_as_the_walker() [io]
     let src = nsytoken.source("fn f()\n    let x = 1 + 2\n")
     let tree = nsyparse.parse(src).tree
     var a = NsytIdentity { seen: 0 }
-    let _ = nsyvisit.rewrite_decl(a, tree.decls[0])
+    let _ = nsyvisit.rewrite_decl(var a, tree.decls[0])
     test.assert(a.seen > 0)
     match tree.decls[0].kind
         NsyDcFn(f) =>
             var b = NsytIdentity { seen: 0 }
-            let _ = nsyvisit.rewrite_stmts(b, f.body)
+            let _ = nsyvisit.rewrite_stmts(var b, f.body)
             test.assert(b.seen > 0)
         _          =>
             test.fail("the first declaration was not a fn")
     var c = NsytIdentity { seen: 0 }
     let e_src = nsytoken.source("a + b")
-    let _ = nsyvisit.rewrite_expr(c, nsyparse.parse_expr(e_src, nsylex.lex(e_src)).expr)
+    let _ = nsyvisit.rewrite_expr(var c, nsyparse.parse_expr(e_src, nsylex.lex(e_src)).expr)
     test.assert(c.seen > 0)
 
 @test

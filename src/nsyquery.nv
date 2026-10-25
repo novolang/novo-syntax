@@ -27,6 +27,7 @@
 use std.list
 use nsytoken
 use nsycheck
+use nsyast
 
 // A node of any category, so that one path can hold all of them.
 pub enum NsyNode

@@ -46,6 +46,7 @@
 
 use std.list
 use nsytoken
+use nsyast
 
 // What an identifier occurrence IS, where it occurs.
 //

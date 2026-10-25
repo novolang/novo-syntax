@@ -50,6 +50,8 @@
 // effect parameter — `fn count<S: Read[e]>(s: S) -> Int [e]` writes
 // `e`, and the clause carries `NsyEffPoly("e")`.  A caller substitutes
 // it with whatever the impl behind `S` supplies.
+use nsytoken
+
 pub enum NsyEffectLabel
     NsyEffIo
     NsyEffNet
