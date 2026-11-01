@@ -1,0 +1,562 @@
+// nsyquery_tests.nv — the questions an editor asks.
+//
+// Offsets are found by searching the text for a needle, so a test reads as
+// "the place after `x.`" and not as a number that goes stale when a line
+// above it is edited. The place queries are given token streams from the
+// lexer, with the trivia, as a caller has them.
+//
+//   novo test tests/nsyquery_tests.nv
+
+use std.str
+use std.list
+use std.fs
+use std.test
+use nsytoken
+use nsylex
+use nsyast
+use nsyparse
+use nsycheck
+use nsyquery
+
+fn read_fixture(name: Str) -> Str
+    fs.read("tests/fixtures/" + name + ".src") ?? ""
+
+// The span of the first declaration. The declaration is bound before it is
+// asked for its span.
+// workaround(cross-module-call-on-an-indexed-field-leaks-its-list-answer): a
+// call into another module with `tree.decls[0]` as an argument leaks.
+fn first_span(tree: NsyTree) -> NsySpan
+    let d = tree.decls[0]
+    d.span
+
+fn second_span(tree: NsyTree) -> NsySpan
+    let d = tree.decls[1]
+    d.span
+
+fn at(text: Str, needle: Str) -> Int
+    str.index(text, needle) ?? 0 - 1
+
+fn parsed(text: Str) -> NsyTree
+    nsyparse.parse(nsytoken.source(text)).tree
+
+fn resolved(text: Str) -> NsyResolution
+    let src = nsytoken.source(text)
+    nsycheck.resolve(src, nsyparse.parse(src).tree, nsycheck.empty_table())
+
+// The place at the end of a text that is being typed.
+fn place_after(text: Str) -> NsyPlace
+    let src = nsytoken.source(text)
+    nsyquery.place_at(src, nsylex.lex(src), str.len(text))
+
+// ── the path ────────────────────────────────────────────────────────
+
+@test
+fn test_the_path_is_outermost_first() [io]
+    let text = "fn main()\n    let x = 1 + 2\n"
+    let p = nsyquery.path_at(parsed(text), at(text, "+ 2"))
+    test.assert(list.len(p.nodes) >= 3)
+    test.assert_eq(nsyquery.node_kind_name(p.nodes[0]), "fn")
+    let inner = p.nodes[list.len(p.nodes) - 1]
+    test.assert(nsytoken.span_len(nsyquery.node_span(inner)) <= nsytoken.span_len(nsyquery.node_span(p.nodes[0])))
+    test.assert_eq(nsyquery.node_kind_name(p.nodes[1]), "statement")
+
+@test
+fn test_every_category_of_node_can_be_on_a_path() [io]
+    let text = "@derive(Eq)\nstruct P\n    x: Int\n\nfn f(a: [Int; 3]) -> Int\n    match a\n        [1, ..] => 5\n        _ => 0\n"
+    let tree = parsed(text)
+    var seen: [Str] = []
+    for needle in ["Eq", "Int\n\nfn", "3]", "[1", "5"]
+        for n in nsyquery.path_at(tree, at(text, needle)).nodes
+            test.assert(nsytoken.span_holds(nsyquery.node_span(n), at(text, needle)))
+            let k = nsyquery.node_kind_name(n)
+            if not list.contains(seen, k)
+                list.push(seen, k)
+    for k in ["struct", "fn", "annotation", "type", "literal", "pattern", "expression", "statement"]
+        test.case(k)
+        test.assert(list.contains(seen, k))
+
+@test
+fn test_an_offset_in_no_node_answers_an_empty_path() [io]
+    let tree = parsed("fn a()\n    pass\n")
+    test.assert_eq(list.len(nsyquery.path_at(tree, 10000).nodes), 0)
+    match nsyquery.node_at(tree, 10000)
+        Some(n) => test.fail("a node past the end")
+        None    => test.assert(true)
+
+@test
+fn test_node_at_is_the_innermost_of_the_path() [io]
+    let text = "fn main()\n    let x = 1 + 2\n"
+    let tree = parsed(text)
+    let off = at(text, "+ 2")
+    let p = nsyquery.path_at(tree, off)
+    match nsyquery.node_at(tree, off)
+        Some(n) =>
+            let inner = p.nodes[list.len(p.nodes) - 1]
+            test.assert_eq(nsytoken.span_len(nsyquery.node_span(n)), nsytoken.span_len(nsyquery.node_span(inner)))
+        None    =>
+            test.fail("an offset inside a body had no node")
+
+@test
+fn test_token_at_answers_on_a_file_that_does_not_parse() [io]
+    // Over the token stream rather than the tree, because semantic
+    // highlighting wants every token, whether or not the parser was able
+    // to make anything of it.
+    let src = nsytoken.source("fn f(\n")
+    let toks = nsylex.lex(src)
+    match nsyquery.token_at(toks, 3)
+        Some(t) => test.assert_eq(nsytoken.slice(src, t.span), "f")
+        None    => test.fail("a token at offset 3 was not found")
+    match nsyquery.token_at(toks, 1000)
+        Some(t) => test.fail("a token past the end")
+        None    => test.assert(true)
+    match nsyquery.token_at([], 0)
+        Some(t) => test.fail("a token in an empty stream")
+        None    => test.assert(true)
+
+// ── what encloses an offset ─────────────────────────────────────────
+
+@test
+fn test_the_enclosing_declaration_and_its_body() [io]
+    let text = "struct P\n    x: Int\n\nfn go()\n    pass\n"
+    let tree = parsed(text)
+    match nsyquery.enclosing_fn(tree, at(text, "pass"))
+        Some(f) => test.assert_eq(f.name, "go")
+        None    => test.fail("an offset inside go() had no enclosing fn")
+    match nsyquery.enclosing_decl(tree, at(text, "x: Int"))
+        Some(d) => test.assert_eq(nsyast.decl_name(d), "P")
+        None    => test.fail("an offset inside P had no enclosing declaration")
+    test.assert_eq(list.len(nsyquery.enclosing_body(tree, at(text, "pass"))), 1)
+    test.case("and an offset in no declaration answers nothing")
+    match nsyquery.enclosing_fn(tree, 10000)
+        Some(f) => test.fail("an offset past the end named '${f.name}'")
+        None    => test.assert(true)
+    match nsyquery.enclosing_decl(tree, 10000)
+        Some(d) => test.fail("a declaration past the end")
+        None    => test.assert(true)
+    test.assert_eq(list.len(nsyquery.enclosing_body(tree, 10000)), 0)
+    test.case("an offset in a struct is in no function")
+    match nsyquery.enclosing_fn(tree, at(text, "x: Int"))
+        Some(f) => test.fail("a struct field is not in a fn")
+        None    => test.assert(true)
+    test.assert_eq(list.len(nsyquery.enclosing_body(tree, at(text, "x: Int"))), 0)
+
+@test
+fn test_a_method_is_a_function_and_a_declaration_of_its_own() [io]
+    let text = "trait T\n    fn d(self) -> Int\n        1\n    fn s(self) -> Int\n\nstruct S\n    n: Int\n\nimpl T for S\n    fn d(self) -> Int\n        2\n    fn s(self) -> Int\n        3\n"
+    let tree = parsed(text)
+    match nsyquery.enclosing_fn(tree, at(text, "2\n"))
+        Some(f) => test.assert_eq(f.name, "d")
+        None    => test.fail("a method had no enclosing fn")
+    match nsyquery.enclosing_fn(tree, at(text, "1\n"))
+        Some(f) => test.assert_eq(f.name, "d")
+        None    => test.fail("a default method had no enclosing fn")
+    match nsyquery.enclosing_decl(tree, at(text, "3\n"))
+        Some(d) => test.assert_eq(nsyast.decl_name(d), "s")
+        None    => test.fail("a method had no declaration")
+    match nsyquery.enclosing_fn(tree, at(text, "impl T"))
+        Some(f) => test.fail("the impl header is no function")
+        None    => test.assert(true)
+
+@test
+fn test_the_enclosing_body_is_the_innermost_block() [io]
+    let text = "fn f(xs: [Int]) -> Int\n    var total = 0\n    for x in xs\n        total = total + x\n        total = total + 1\n    while total > 0\n        total = total - 1\n    if total == 0\n        total = 9\n    else\n        total = 8\n    let m = match total\n        0 => 1\n        _ =>\n            let k = 4\n            k\n    let g = y =>\n        let z = y\n        z\n    let r = loop\n        break 1\n    let _ = (m, g, r)\n    fn inner() -> Int\n        7\n    let (a, b) = (1, 2)\n    let Some(c) = Some(1) else\n        return 0\n    system\n        total = 5\n    unsafe_discharge [time]\n        total = 6\n    return total\n"
+    let tree = parsed(text)
+    let top = list.len(nsyquery.enclosing_body(tree, at(text, "var total")))
+    test.assert(top > 5)
+    test.assert_eq(list.len(nsyquery.enclosing_body(tree, at(text, "total + x"))), 2)
+    test.assert_eq(list.len(nsyquery.enclosing_body(tree, at(text, "total - 1"))), 1)
+    test.assert_eq(list.len(nsyquery.enclosing_body(tree, at(text, "total = 9"))), 1)
+    test.assert_eq(list.len(nsyquery.enclosing_body(tree, at(text, "total = 8"))), 1)
+    test.assert_eq(list.len(nsyquery.enclosing_body(tree, at(text, "let k"))), 2)
+    test.assert_eq(list.len(nsyquery.enclosing_body(tree, at(text, "let z"))), 2)
+    test.assert_eq(list.len(nsyquery.enclosing_body(tree, at(text, "break 1"))), 1)
+    test.assert_eq(list.len(nsyquery.enclosing_body(tree, at(text, "7\n"))), 1)
+    test.assert_eq(list.len(nsyquery.enclosing_body(tree, at(text, "return 0"))), 1)
+    test.assert_eq(list.len(nsyquery.enclosing_body(tree, at(text, "total = 5"))), 1)
+    test.assert_eq(list.len(nsyquery.enclosing_body(tree, at(text, "total = 6"))), 1)
+
+@test
+fn test_blocks_inside_expressions_of_other_statements() [io]
+    let text = "fn f(o: ?Int) -> Int\n    var a = 0\n    a = if true\n        1\n    else\n        2\n    let r = match o\n        Some(v) =>\n            let w = v\n            w\n        None => 0\n"
+    let tree = parsed(text)
+    test.assert_eq(list.len(nsyquery.enclosing_body(tree, at(text, "1\n    else"))), 1)
+    test.assert_eq(list.len(nsyquery.enclosing_body(tree, at(text, "w\n        None"))), 2)
+
+// ── what kind of place is this ──────────────────────────────────────
+
+@test
+fn test_the_place_comes_from_the_tokens_not_the_tree() [io]
+    // The offset a completion fires at is, by definition, in a file that
+    // does not parse.
+    let place = place_after("fn f()\n    x.")
+    test.assert(place.kind == NsyPlMember)
+    test.assert_eq(place.receiver.start, 11)
+    test.assert_eq(place.receiver.stop, 12)
+    test.case("a word begun after the dot is the prefix")
+    let word = place_after("fn f()\n    x.le")
+    test.assert(word.kind == NsyPlMember)
+    test.assert_eq(word.prefix, "le")
+
+@test
+fn test_the_receiver_runs_back_over_calls_and_subscripts() [io]
+    let call = place_after("fn f()\n    a.b(1).c[2].")
+    test.assert(call.kind == NsyPlMember)
+    test.assert_eq(call.receiver.start, 11)
+    let safe = place_after("fn f()\n    a?.")
+    test.assert(safe.kind == NsyPlMember)
+    let unclosed = place_after("fn f()\n    ).")
+    test.assert(unclosed.kind == NsyPlMember)
+    test.assert_eq(unclosed.receiver.start, 12)
+    let operator = place_after("fn f()\n    1 + a.")
+    test.assert_eq(operator.receiver.start, 15)
+
+@test
+fn test_a_half_written_annotation_is_a_type_place() [io]
+    test.assert(place_after("fn f(a: ").kind == NsyPlType)
+    test.assert(place_after("struct P\n    x: ").kind == NsyPlType)
+    test.assert(place_after("fn f() -> ").kind == NsyPlType)
+    test.assert(place_after("fn f() -> Vec<").kind == NsyPlType)
+    test.assert(place_after("fn f()\n    let x = y as ").kind == NsyPlType)
+    test.assert(place_after("fn f(a: Int, b: Ma").kind == NsyPlType)
+
+@test
+fn test_a_colon_inside_a_subscript_is_an_expression_place() [io]
+    // `xs[1:` is half a slice. The colon separates two bounds, and a bound
+    // is an expression, so nothing here asks for a type.
+    test.assert(place_after("fn f()\n    xs[1:").kind == NsyPlExpr)
+    test.case("while the colon after a parameter name still starts a type")
+    test.assert(place_after("fn f(xs: ").kind == NsyPlType)
+    test.case("a list literal is not a subscript")
+    test.assert(place_after("fn f()\n    let l = [a: ").kind == NsyPlType)
+    test.case("a struct literal's field and a call's label take values")
+    test.assert(place_after("fn f()\n    P { x: ").kind == NsyPlExpr)
+    test.assert(place_after("fn f()\n    g(x: ").kind == NsyPlExpr)
+
+@test
+fn test_the_other_places() [io]
+    test.assert(place_after("let x = ").kind == NsyPlExpr)
+    test.assert(place_after("fn f()\n    let ").kind == NsyPlPattern)
+    test.assert(place_after("fn f()\n    for ").kind == NsyPlPattern)
+    test.assert(place_after("fn f(").kind == NsyPlPattern)
+    test.assert(place_after("fn f(a: Int, ").kind == NsyPlPattern)
+    test.assert(place_after("fn f()\n    match x\n        ").kind == NsyPlPattern)
+    test.assert(place_after("fn f()\n    foo(").kind == NsyPlExpr)
+    test.assert(place_after("fn f()\n    ").kind == NsyPlExpr)
+    test.assert(place_after("").kind == NsyPlDeclaration)
+    test.assert(place_after("fn f()\n    pass\n").kind == NsyPlDeclaration)
+    test.assert(place_after("pub ").kind == NsyPlDeclaration)
+    test.assert(place_after("@").kind == NsyPlAnnotation)
+    test.assert(place_after("@der").kind == NsyPlAnnotation)
+    test.assert(place_after("use std.").kind == NsyPlUsePath)
+    test.assert(place_after("pub use a.b").kind == NsyPlUsePath)
+    test.assert(place_after("fn f() [").kind == NsyPlEffectLabel)
+    test.assert(place_after("pub fn f(a: Int) [io, ").kind == NsyPlEffectLabel)
+
+@test
+fn test_a_word_being_typed_is_the_prefix() [io]
+    let p = place_after("fn f()\n    let total = tot")
+    test.assert(p.kind == NsyPlExpr)
+    test.assert_eq(p.prefix, "tot")
+    test.assert_eq(place_after("fn f()\n    let total = ").prefix, "")
+
+@test
+fn test_prose_is_a_place_where_nothing_is_suggested() [io]
+    // Saying so is not the same as having no answer.
+    let src = nsytoken.source("// a comment here\nlet s = \"text \${1 + 2} more\"\n")
+    let toks = nsylex.lex(src)
+    test.assert(nsyquery.place_at(src, toks, 6).kind == NsyPlProse)
+    test.assert(nsyquery.place_at(src, toks, at(src.text, "text") + 2).kind == NsyPlProse)
+    test.case("the hole in a string is an expression place")
+    test.assert(nsyquery.place_at(src, toks, at(src.text, "1 + 2")).kind == NsyPlStrHole)
+    test.case("an offset at the start of a string is outside it")
+    test.assert(nsyquery.place_at(src, toks, at(src.text, "\"text")).kind != NsyPlProse)
+
+// ── the file, summarised ────────────────────────────────────────────
+
+@test
+fn test_an_outline_nests_and_names_two_spans() [io]
+    // `selection` is the NAME alone and `span` the whole declaration: the
+    // two an editor needs to both highlight a row and reveal the right
+    // lines when it is clicked.
+    let text = "struct P\n    x: Int\n\nimpl Shown for P\n    fn show(self) -> Str\n        \"p\"\n"
+    let src = nsytoken.source(text)
+    let items = nsyquery.outline(src, parsed(text))
+    test.assert_eq(list.len(items), 2)
+    test.assert_eq(items[0].name, "P")
+    test.assert_eq(list.len(items[0].children), 1)
+    test.assert_eq(items[0].children[0].name, "x")
+    test.assert_eq(items[0].children[0].detail, "Int")
+    test.assert(nsytoken.span_len(items[0].selection) < nsytoken.span_len(items[0].span))
+    test.assert_eq(nsytoken.slice(src, items[0].selection), "P")
+    test.assert_eq(items[1].name, "impl Shown for P")
+    test.assert_eq(items[1].children[0].name, "show")
+    test.assert_eq(items[1].children[0].detail, "fn show(self) -> Str")
+
+@test
+fn test_the_outline_has_an_entry_for_each_declaration_kind() [io]
+    let text = "enum E\n    A\n\nerror_kind K\n    Bad(n: Int) code: \"E1\"\n\nstate_machine M\n    states\n        Idle\n    events\n        Go\n    transitions\n        Idle + Go => Idle\n\nregister R at 0x40 : u32\n    f : 1\n\nperipheral P at 0x50\n    register Q at 0x0 : u32\n        g : 1\n\nperipheral type PT\n    register Q at 0x0 : u32\n        g : 1\n\nmemory_map Mm\n    region flash at 0x0 size 1 KB\n\nvector_table arm\n    reset => start\n\nbsp Board\n    name: \"b\"\n\ntrait T\n    fn one(self) -> Int\n    fn two(self) -> Int\n        1\n\nimpl Plain\n    fn x(self)\n        pass\n\nalias Al = Int\nconst C = 1\nstatic ST: [u8; 8]\nframe Fr = Header ++ Body\nprompt Pr(a: Int) = \"p\"\nuse std.list\n@when(true)\nfn conditional()\n    pass\nlet top = 1\nvar counter = 2\nfn f()\n    pass\n"
+    let src = nsytoken.source(text)
+    let items = nsyquery.outline(src, parsed(text))
+    var names: [Str] = []
+    for i in items
+        list.push(names, i.name)
+    for n in ["E",
+    "K",
+    "M",
+    "R",
+    "P",
+    "PT",
+    "Mm",
+    "arm",
+    "Board",
+    "T",
+    "impl Plain",
+    "Al",
+    "C",
+    "ST",
+    "Fr",
+    "Pr",
+    "top",
+    "counter",
+    "f"]
+        test.case(n)
+        test.assert(list.contains(names, n))
+    test.assert_eq(list.len(items[1].children), 1)
+    test.assert_eq(items[1].children[0].detail, "E1")
+
+@test
+fn test_a_trait_outline_lists_its_members() [io]
+    let text = "trait T\n    fn one(self) -> Int\n    fn two(self) -> Int\n        1\n"
+    let items = nsyquery.outline(nsytoken.source(text), parsed(text))
+    test.assert_eq(list.len(items[0].children), 2)
+
+@test
+fn test_fold_ranges_cover_the_bodies() [io]
+    let text = "fn a()\n    pass\n\nfn b(x: Int,\n     y: Int)\n    pass\n\n// one\n// two\n// three\nfn c()\n    pass\n// tail one\n// tail two\n// tail three\n"
+    let src = nsytoken.source(text)
+    let folds = nsyquery.fold_ranges(src, nsylex.lex(src))
+    test.assert(list.len(folds) >= 6)
+    test.case("a run of two comment lines is not a fold")
+    let short = nsytoken.source("// one\n// two\nfn a()\n    pass\n")
+    test.assert_eq(list.len(nsyquery.fold_ranges(short, nsylex.lex(short))), 1)
+    test.case("a bracket on one line is not a fold")
+    let flat = nsytoken.source("let x = [1, 2]\n")
+    test.assert_eq(list.len(nsyquery.fold_ranges(flat, nsylex.lex(flat))), 0)
+
+@test
+fn test_selection_ranges_grow_outwards() [io]
+    // The path's spans, plus two an editor wants that are not nodes: the
+    // WORD at the offset, and the line.
+    let text = "fn main()\n    let total = 1 + 2\n"
+    let src = nsytoken.source(text)
+    let ranges = nsyquery.selection_ranges(src, parsed(text), at(text, "total"))
+    test.assert(list.len(ranges) >= 3)
+    var last = 0
+    for sp in ranges
+        test.assert(nsytoken.span_len(sp) >= last)
+        last = nsytoken.span_len(sp)
+    test.assert_eq(nsytoken.slice(src, ranges[0]), "total")
+    test.case("an offset between declarations has the line and the word only")
+    let gap = nsyquery.selection_ranges(nsytoken.source("fn a()\n    pass\n\nx\n"), parsed("fn a()\n    pass\n\nx\n"), 16)
+    test.assert(list.len(gap) <= 2)
+
+// ── names ───────────────────────────────────────────────────────────
+
+@test
+fn test_definitions_references_and_go_to_definition() [io]
+    let text = "fn go()\n    pass\n\nfn main()\n    go()\n"
+    let res = resolved(text)
+    test.assert_eq(list.len(nsyquery.definitions(res, "go")), 1)
+    test.assert_eq(list.len(nsyquery.definitions(res, "nothing")), 0)
+    let declared = nsyquery.definitions(res, "go")[0].span
+    test.assert_eq(list.len(nsyquery.references(res, declared)), 2)
+    match nsyquery.definition_at(res, at(text, "    go()") + 4)
+        Some(sym) => test.assert_eq(sym.name, "go")
+        None      => test.fail("the declaration resolved to nothing")
+    match nsyquery.definition_at(res, 10000)
+        Some(sym) => test.fail("a definition past the end")
+        None      => test.assert(true)
+    test.case("an empty span names no declaration")
+    test.assert_eq(list.len(nsyquery.references(res, NsySpan { start: 0, stop: 0 })), 0)
+
+@test
+fn test_a_rename_edits_the_declaration_and_every_use_of_it_only() [io]
+    let text = "fn a()\n    let x = 1\n    let _ = x\n\nfn b()\n    let x = 2\n    let _ = x\n"
+    let res = resolved(text)
+    let first = nsyquery.rename_spans(res, at(text, "x = 1"))
+    test.assert_eq(list.len(first), 2)
+    test.assert(first[0].start < first[1].start)
+    test.case("from a use as well as from the declaration")
+    test.assert_eq(list.len(nsyquery.rename_spans(res, at(text, "x\n\nfn b"))), 2)
+    test.case("nothing renameable answers nothing")
+    test.assert_eq(list.len(nsyquery.rename_spans(res, 10000)), 0)
+
+@test
+fn test_a_name_from_elsewhere_is_not_renameable() [io]
+    let t = nsycheck.table_from([nsycheck.symbol("trim", NsySymFn, "str")], [])
+    let text = "use std.str\n\nfn f(s: Str)\n    let _ = str.trim(s)\n"
+    let src = nsytoken.source(text)
+    let res = nsycheck.resolve(src, nsyparse.parse(src).tree, t)
+    test.assert_eq(list.len(nsyquery.rename_spans(res, at(text, "trim"))), 0)
+
+// ── doc comments ────────────────────────────────────────────────────
+
+@test
+fn test_a_doc_comment_is_a_position_fact() [io]
+    // novo-lang has no `///` marker: a doc comment is an ordinary comment
+    // that a declaration follows.
+    let text = "// What it does.\n// Two lines.\nfn f()\n    pass\n"
+    let src = nsytoken.source(text)
+    let toks = nsylex.lex(src)
+    let tree = nsyparse.parse_tokens(src, toks).tree
+    match nsyquery.doc_comment(src, toks, first_span(tree))
+        Some(sp) => test.assert_eq(nsyquery.doc_text(src, sp), "What it does.\nTwo lines.")
+        None     => test.fail("the declaration's doc comment was not found")
+
+@test
+fn test_annotations_sit_between_the_comment_and_the_declaration() [io]
+    let text = "// Documented.\n@inline\nfn f()\n    pass\n"
+    let src = nsytoken.source(text)
+    let toks = nsylex.lex(src)
+    let tree = nsyparse.parse_tokens(src, toks).tree
+    match nsyquery.doc_comment(src, toks, first_span(tree))
+        Some(sp) => test.assert_eq(nsyquery.doc_text(src, sp), "Documented.")
+        None     => test.fail("the comment above the annotation was not found")
+
+@test
+fn test_a_blank_line_breaks_the_attachment() [io]
+    let text = "// Not about the fn.\n\nfn f()\n    pass\n"
+    let src = nsytoken.source(text)
+    let toks = nsylex.lex(src)
+    let tree = nsyparse.parse_tokens(src, toks).tree
+    test.assert(nsyquery.doc_comment(src, toks, first_span(tree)) == None)
+
+@test
+fn test_a_comment_after_code_is_not_a_doc_comment() [io]
+    let text = "let x = 1  // trailing\nfn f()\n    pass\n"
+    let src = nsytoken.source(text)
+    let toks = nsylex.lex(src)
+    let tree = nsyparse.parse_tokens(src, toks).tree
+    test.assert(nsyquery.doc_comment(src, toks, second_span(tree)) == None)
+    test.case("and a declaration with nothing above it has none")
+    let first = nsytoken.source("fn f()\n    pass\n")
+    let ft = nsylex.lex(first)
+    test.assert(nsyquery.doc_comment(first, ft, first_span(nsyparse.parse_tokens(first, ft).tree)) == None)
+    test.assert(nsyquery.doc_comment(first, [], NsySpan { start: 0, stop: 3 }) == None)
+
+@test
+fn test_a_doc_comment_of_a_method() [io]
+    let text = "impl S\n    // Method doc.\n    fn m(self)\n        pass\n"
+    let src = nsytoken.source(text)
+    let toks = nsylex.lex(src)
+    let tree = nsyparse.parse_tokens(src, toks).tree
+    match nsyquery.enclosing_fn(tree, at(text, "pass"))
+        Some(f) =>
+            match nsyquery.doc_comment(src, toks, f.span)
+                Some(sp) => test.assert_eq(nsyquery.doc_text(src, sp), "Method doc.")
+                None     => test.fail("the method's comment was not found")
+        None    => test.fail("no method")
+
+@test
+fn test_doc_examples_are_spans_of_their_contents() [io]
+    // Spans rather than text, so a diagnostic raised inside an example can
+    // be reported at its real position in the file it was written in.
+    let text = "// What it does.\n//\n// ```novo\n// let x = 1\n// let y = 2\n// ```\n//\n// ```novo\n// z\n// ```\nfn f()\n    pass\n"
+    let src = nsytoken.source(text)
+    let toks = nsylex.lex(src)
+    let tree = nsyparse.parse_tokens(src, toks).tree
+    match nsyquery.doc_comment(src, toks, first_span(tree))
+        Some(sp) =>
+            let ex = nsyquery.doc_examples(src, sp)
+            test.assert_eq(list.len(ex), 2)
+            test.assert_eq(nsytoken.slice(src, ex[0]), "let x = 1\n// let y = 2")
+            test.assert_eq(nsytoken.slice(src, ex[1]), "z")
+        None     =>
+            test.fail("the declaration's doc comment was not found")
+
+@test
+fn test_an_example_that_is_not_closed_is_not_an_example() [io]
+    let text = "// ```novo\n// let x = 1\nfn f()\n    pass\n"
+    let src = nsytoken.source(text)
+    let toks = nsylex.lex(src)
+    let tree = nsyparse.parse_tokens(src, toks).tree
+    match nsyquery.doc_comment(src, toks, first_span(tree))
+        Some(sp) => test.assert_eq(list.len(nsyquery.doc_examples(src, sp)), 0)
+        None     => test.fail("no doc comment")
+
+@test
+fn test_doc_text_with_hash_markers_and_bare_slashes() [io]
+    let text = "//tight\n//\n// spaced\n"
+    let src = nsytoken.source(text)
+    test.assert_eq(nsyquery.doc_text(src, NsySpan { start: 0, stop: str.len(text) - 1 }), "tight\n\nspaced")
+    test.assert_eq(nsyquery.doc_text(nsytoken.source("plain"), NsySpan { start: 0, stop: 5 }), "plain")
+
+@test
+fn test_every_fixture_answers_every_query_without_failing() [fs, io]
+    for name in ["exprs",
+    "stmts",
+    "decls",
+    "embedded",
+    "when",
+    "family",
+    "script",
+    "lax",
+    "faults_stmts",
+    "faults_decls",
+    "faults_types",
+    "faults_eof"]
+        test.case(name)
+        let text = read_fixture(name)
+        let src = nsytoken.source(text)
+        let toks = nsylex.lex(src)
+        let tree = nsyparse.parse_tokens(src, toks).tree
+        let n = str.len(text)
+        var off = 0
+        while off < n
+            let p = nsyquery.path_at(tree, off)
+            let pl = nsyquery.place_at(src, toks, off)
+            test.assert(list.len(p.nodes) < 1000)
+            test.assert(pl.prefix == pl.prefix)
+            off = off + 7
+        test.assert(list.len(nsyquery.outline(src, tree)) >= 0)
+        test.assert(list.len(nsyquery.fold_ranges(src, toks)) >= 0)
+        test.assert(list.len(nsyquery.selection_ranges(src, tree, n / 2)) >= 0)
+        test.assert(list.len(nsyquery.enclosing_body(tree, n / 2)) >= 0)
+
+@test
+fn test_the_enclosing_body_in_the_remaining_block_forms() [io]
+    let text = "fn f(o: ?Int) -> Int\n    var a = 0\n\n    wrapping\n        a = a + 1\n    let g = x => x + 1\n    match o\n        _ => return 1\n    return a\n\nfn empty()\n"
+    let tree = parsed(text)
+    test.case("an offset on a blank line between statements is in the function's own block")
+    test.assert_eq(list.len(nsyquery.enclosing_body(tree, at(text, "var a = 0\n") + 10)), 5)
+    test.case("wrapping, an expression lambda and a one-line arm")
+    test.assert_eq(list.len(nsyquery.enclosing_body(tree, at(text, "a = a + 1"))), 1)
+    test.assert_eq(list.len(nsyquery.enclosing_body(tree, at(text, "x + 1"))), 5)
+    test.assert_eq(list.len(nsyquery.enclosing_body(tree, at(text, "return 1"))), 1)
+    test.case("a function without a body has none")
+    test.assert_eq(list.len(nsyquery.enclosing_body(tree, at(text, "fn empty") + 4)), 0)
+
+@test
+fn test_places_with_no_header_and_with_unmatched_brackets() [io]
+    test.assert(place_after("    ").kind == NsyPlExpr)
+    let grouped = place_after("fn f()\n    1 + (a).")
+    test.assert(grouped.kind == NsyPlMember)
+    test.assert_eq(grouped.receiver.start, 15)
+    test.case("a closer whose opener the caller's tokens do not have")
+    let text = "fn f()\n    a(1)."
+    let src = nsytoken.source(text)
+    var toks: [NsyToken] = []
+    for t in nsylex.lex(src)
+        if nsytoken.slice(src, t.span) != "("
+            list.push(toks, t)
+    let p = nsyquery.place_at(src, toks, str.len(text))
+    test.assert(p.kind == NsyPlMember)
+    test.assert_eq(p.receiver.start, 15)
+
+@test
+fn test_the_selection_on_blank_space_is_the_line_only() [io]
+    let text = "fn f()\n    let x = 1\n"
+    let src = nsytoken.source(text)
+    let ranges = nsyquery.selection_ranges(src, parsed(text), at(text, "    let") + 1)
+    test.assert(list.len(ranges) >= 1)
+    test.assert(nsytoken.span_len(ranges[0]) > 1)

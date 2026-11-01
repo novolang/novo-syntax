@@ -1,0 +1,952 @@
+// nsyquery.nv — the questions an editor asks.
+//
+// A PATH, NOT A NODE, and that is the decision this module is built on.
+// "What is at offset 4021" is almost never the question: an editor asking
+// for a hover wants the innermost node AND the function it is in, "expand
+// selection" walks outwards a node at a time, completion needs to know
+// whether the enclosing node is a type annotation or an expression, and a
+// code action needs the declaration to rewrite. A query that answered only
+// the innermost node would make each of those a second traversal, and the
+// one after that a third. `path_at` answers the whole chain from the file
+// down, once.
+//
+// AND THE PLACE COMES FROM THE TOKENS, NOT THE TREE.  The offset a
+// completion fires at is, almost by definition, in a file that does not
+// parse: `x.` is not an expression, and `fn f(a: ` is not a declaration.
+// The tree at that offset is an error node, and an error node cannot say
+// whether a type or an expression was being written. So `place_at` reads
+// the TOKENS around the offset and answers from them; the tree is what the
+// other queries use. A language server built on the tree alone answers "no
+// suggestions" exactly when a person has asked for one.
+//
+// NO EFFECTS.
+
+use std.str
+use std.list
+use nsytoken
+use nsylex
+use nsycheck
+use nsyast
+use nsyvisit
+use nsyprint
+
+// A node of any category, so that one path can hold all of them.
+pub enum NsyNode
+    NsyNdDecl(decl: NsyDecl)
+    NsyNdStmt(stmt: NsyStmt)
+    NsyNdExpr(value: NsyExpr)
+    NsyNdPat(pat: NsyPat)
+    NsyNdType(ty: NsyType)
+    NsyNdAnnot(annot: NsyAnnot)
+    NsyNdLit(lit: NsyLit)
+
+// The span of any node.
+pub fn node_span(node: NsyNode) -> NsySpan
+    match node
+        NsyNdDecl(d)  => d.span
+        NsyNdStmt(s)  => s.span
+        NsyNdExpr(x)  => x.span
+        NsyNdPat(p)   => p.span
+        NsyNdType(t)  => t.span
+        NsyNdAnnot(a) => a.span
+        NsyNdLit(l)   => l.span
+
+// A short kind word for a node: what an editor labels a breadcrumb with.
+// A declaration answers its own word (`fn`, `struct`, `impl`), the others
+// the category.
+pub fn node_kind_name(node: NsyNode) -> Str
+    match node
+        NsyNdDecl(d)  => nsyast.decl_kind_name(d)
+        NsyNdStmt(s)  => "statement"
+        NsyNdExpr(x)  => "expression"
+        NsyNdPat(p)   => "pattern"
+        NsyNdType(t)  => "type"
+        NsyNdAnnot(a) => "annotation"
+        NsyNdLit(l)   => "literal"
+
+// The chain of nodes containing an offset, OUTERMOST FIRST.
+//
+// `nodes[0]` is the declaration the offset is in and the last element is
+// the innermost node containing it. An empty path means the offset is in no
+// node: between two declarations, inside trivia, past the end of the file.
+pub struct NsyPath
+    nodes: [NsyNode]
+
+// Collects the nodes whose span holds an offset, refusing to enter the ones
+// that do not.
+struct Pather
+    var offset: Int
+    var nodes: [NsyNode]
+
+impl NsyVisitor[] for Pather
+    fn enter_decl(var self, decl: NsyDecl) -> Bool
+        if nsytoken.span_holds(decl.span, self.offset)
+            list.push(self.nodes, NsyNdDecl(decl))
+            return true
+        false
+
+    fn enter_stmt(var self, stmt: NsyStmt) -> Bool
+        if nsytoken.span_holds(stmt.span, self.offset)
+            list.push(self.nodes, NsyNdStmt(stmt))
+            return true
+        false
+
+    fn enter_expr(var self, value: NsyExpr) -> Bool
+        if nsytoken.span_holds(value.span, self.offset)
+            list.push(self.nodes, NsyNdExpr(value))
+            return true
+        false
+
+    fn enter_pat(var self, pat: NsyPat) -> Bool
+        if nsytoken.span_holds(pat.span, self.offset)
+            list.push(self.nodes, NsyNdPat(pat))
+            return true
+        false
+
+    fn enter_type(var self, ty: NsyType) -> Bool
+        if nsytoken.span_holds(ty.span, self.offset)
+            list.push(self.nodes, NsyNdType(ty))
+            return true
+        false
+
+    fn enter_annot(var self, annot: NsyAnnot) -> Bool
+        if nsytoken.span_holds(annot.span, self.offset)
+            list.push(self.nodes, NsyNdAnnot(annot))
+            return true
+        false
+
+    fn visit_lit(var self, lit: NsyLit)
+        if nsytoken.span_holds(lit.span, self.offset)
+            list.push(self.nodes, NsyNdLit(lit))
+
+// The path to an offset.
+//
+// ```novo
+// use nsytoken
+// use nsyparse
+// use nsyquery
+//
+// fn main() [io]
+//     let s = nsytoken.source("fn main()\n    pass\n")
+//     let r = nsyparse.parse(s)
+//     println("${list.len(nsyquery.path_at(r.tree, 3).nodes)}")
+// ```
+pub fn path_at(tree: NsyTree, offset: Int) -> NsyPath
+    var p = Pather { offset: offset, nodes: [] }
+    nsyvisit.walk_tree(var p, tree)
+    NsyPath { nodes: p.nodes }
+
+// The innermost node containing an offset.
+pub fn node_at(tree: NsyTree, offset: Int) -> ?NsyNode
+    let p = path_at(tree, offset)
+    if list.len(p.nodes) == 0
+        return None
+    Some(p.nodes[list.len(p.nodes) - 1])
+
+// The token at an offset, trivia included.
+//
+// Over the TOKEN stream rather than the tree, and separate from `node_at`
+// for the reason the header gives: the token is there on a file that does
+// not parse, and semantic highlighting wants every token whether or not the
+// parser could use it.
+pub fn token_at(toks: [NsyToken], offset: Int) -> ?NsyToken
+    match nsytoken.index_at(toks, offset)
+        None    => None
+        Some(i) =>
+            if nsytoken.span_holds(toks[i].span, offset)
+                return Some(toks[i])
+            None
+
+// ── the enclosing function, declaration and block ───────────────────
+
+// The function declared with `d`, and the methods of an impl or a trait,
+// innermost last.
+fn fns_of(d: NsyDecl) -> [NsyFn]
+    var out: [NsyFn] = []
+    match d.kind
+        NsyDcFn(f)    => list.push(out, f)
+        NsyDcImpl(im) =>
+            out = list.concat(out, im.fns)
+        NsyDcTrait(t) =>
+            for m in t.members
+                match m
+                    NsyTmSig(g)     => ()
+                    NsyTmDefault(f) => list.push(out, f)
+        _             => ()
+    out
+
+// The function declaration containing an offset: a function, or a method
+// of an impl or a trait.
+pub fn enclosing_fn(tree: NsyTree, offset: Int) -> ?NsyFn
+    for d in tree.decls
+        if nsytoken.span_holds(d.span, offset)
+            for f in fns_of(d)
+                if nsytoken.span_holds(f.span, offset)
+                    return Some(f)
+    None
+
+// The declaration containing an offset: a `fn`, a `struct`, an `impl`. An
+// `impl`'s method answers a declaration of the method's `fn`; use
+// `path_at` when the enclosing `impl` is what is wanted.
+pub fn enclosing_decl(tree: NsyTree, offset: Int) -> ?NsyDecl
+    for d in tree.decls
+        if nsytoken.span_holds(d.span, offset)
+            match d.kind
+                NsyDcImpl(im) =>
+                    for f in im.fns
+                        if nsytoken.span_holds(f.span, offset)
+                            return Some(NsyDecl { kind: NsyDcFn(f), span: f.span })
+                _             => ()
+            return Some(d)
+    None
+
+// The block inside `stmts` that holds `offset` most closely.
+fn block_in(stmts: [NsyStmt], offset: Int) -> [NsyStmt]
+    for s in stmts
+        if nsytoken.span_holds(s.span, offset)
+            for inner in blocks_of(s)
+                if span_covers(inner, offset)
+                    return block_in(inner, offset)
+            return stmts[:]
+    stmts[:]
+
+// The statements of the blocks one statement holds, each block whole.
+fn blocks_of(s: NsyStmt) -> [[NsyStmt]]
+    var out: [[NsyStmt]] = []
+    match s.kind
+        NsyStFor(b, t, src, bd)        => list.push(out, bd[:])
+        NsyStWhile(c, bd)              => list.push(out, bd[:])
+        NsyStLetElse(isv, p, x, b, il) => list.push(out, b[:])
+        NsyStSystem(bd)                => list.push(out, bd[:])
+        NsyStWrapping(bd)              => list.push(out, bd[:])
+        NsyStDischarge(eff, bd)        => list.push(out, bd[:])
+        NsyStDecl(d)                   => list.push(out, nsyvisit.decl_bodies(d))
+        NsyStExpr(x)                   => expr_blocks_of(x, var out)
+        NsyStLet(n, m, t, x)           => expr_blocks_of(x, var out)
+        NsyStVar(n, t, x)              => expr_blocks_of(x, var out)
+        NsyStAssign(t, op, x)          => expr_blocks_of(x, var out)
+        NsyStReturn(x)                 =>
+            match x
+                Some(y) => expr_blocks_of(y, var out)
+                None    => ()
+        _                              => ()
+    out
+
+// The blocks of an expression, one list each: a lambda's body, a `loop`, the
+// branches of an `if`, the arms of a `match`; and those of its children.
+fn expr_blocks_of(x: NsyExpr, var out: [[NsyStmt]])
+    match x.kind
+        NsyExLambda(lam) =>
+            match lam.body
+                NsyLbExpr(e)  => expr_blocks_of(e, var out)
+                NsyLbBlock(b) => list.push(out, b[:])
+        NsyExIf(n)       =>
+            list.push(out, n.then_body[:])
+            for b in n.branches
+                list.push(out, b.body[:])
+        NsyExMatch(n)    =>
+            for a in n.arms
+                match a.body
+                    NsyAbBlock(b) => list.push(out, b[:])
+                    NsyAbExpr(e)  => expr_blocks_of(e, var out)
+                    NsyAbStmt(st) => list.push(out, [st])
+        NsyExLoop(b)     => list.push(out, b[:])
+        _                =>
+            for c in nsyvisit.expr_children(x)
+                expr_blocks_of(c, var out)
+
+// Does a block, as its first statement's start to its last one's stop, hold
+// the offset?
+fn span_covers(stmts: [NsyStmt], offset: Int) -> Bool
+    if list.len(stmts) == 0
+        return false
+    offset >= stmts[0].span.start and offset < stmts[list.len(stmts) - 1].span.stop
+
+// The statement block containing an offset, as its statements. Empty when
+// the offset is in no function body.
+pub fn enclosing_body(tree: NsyTree, offset: Int) -> [NsyStmt]
+    match enclosing_fn(tree, offset)
+        None    => []
+        Some(f) =>
+            if span_covers(f.body, offset)
+                return block_in(f.body, offset)
+            []
+
+// ── what kind of place is this ──────────────────────────────────────
+
+// What the grammar admits at an offset.
+//
+// Answered from the TOKENS, so it is right on a file mid-edit, which is the
+// only kind of file it is ever asked about.
+pub enum NsyPlaceKind
+    // A value: after `=`, inside a call's arguments, on either side of an
+    // operator, and after a `:` inside a postfix `[…]`, where the colon
+    // separates the bounds of a slice.
+    NsyPlExpr
+    // A type: after a `:` in a parameter or field, after `->`, inside
+    // `<…>`, after `as`. A `:` inside a postfix `[…]` is not one of these.
+    NsyPlType
+    // A pattern, or a name being introduced: after `match`'s INDENT, after
+    // `for`, after `let` and `var` before the `=`, a parameter's name.
+    NsyPlPattern
+    // After a `.` or `?.`: the member of a receiver. The receiver's span is
+    // on the place.
+    NsyPlMember
+    // At the start of a line at declaration level: `fn`, `struct`, `pub`,
+    // `use`.
+    NsyPlDeclaration
+    // After an `@`.
+    NsyPlAnnotation
+    // Inside a `use` path.
+    NsyPlUsePath
+    // Inside an effect clause's brackets.
+    NsyPlEffectLabel
+    // Inside a `${…}` in a string literal, which is an expression place
+    // inside a token that is not one, and the reason a completion has to
+    // consult the segment structure rather than the token kind.
+    NsyPlStrHole
+    // Inside a comment or a string's literal text: nothing is suggested,
+    // and saying so is not the same as having no answer.
+    NsyPlProse
+
+// What can be written at an offset, and what it would attach to.
+//
+// `receiver` is the span of the expression before a `.`, empty elsewhere;
+// it is what a member completion needs in order to ask `nsycheck` for the
+// receiver's type. `prefix` is the partial word already typed at the
+// offset, which a caller filters its suggestions by; empty when the offset
+// is not inside a word.
+pub struct NsyPlace
+    kind: NsyPlaceKind
+    receiver: NsySpan
+    prefix: Str
+
+fn empty_span(at: Int) -> NsySpan
+    NsySpan { start: at, stop: at }
+
+fn place(kind: NsyPlaceKind, prefix: Str) -> NsyPlace
+    NsyPlace { kind: kind, receiver: empty_span(0), prefix: prefix }
+
+fn is_comment_tok(t: NsyToken) -> Bool
+    match t.kind
+        NsyTkTrivia(tr) => tr != NsyTrBlankLines
+        _               => false
+
+fn is_word_tok(t: NsyToken) -> Bool
+    match t.kind
+        NsyTkIdent      => true
+        NsyTkKeyword(k) => true
+        _               => false
+
+fn is_ident_tok(t: NsyToken) -> Bool
+    match t.kind
+        NsyTkIdent => true
+        _          => false
+
+fn is_punct(t: NsyToken, p: NsyPunct) -> Bool
+    match t.kind
+        NsyTkPunct(q) => q == p
+        _             => false
+
+fn is_kw(t: NsyToken, k: NsyKeyword) -> Bool
+    match t.kind
+        NsyTkKeyword(q) => q == k
+        _               => false
+
+fn is_open(t: NsyToken) -> Bool
+    match t.kind
+        NsyTkPunct(q) =>
+            match nsytoken.punct_opens(q)
+                Some(c) => true
+                None    => false
+        _             => false
+
+fn is_close(t: NsyToken) -> Bool
+    match t.kind
+        NsyTkPunct(q) => nsytoken.punct_closes(q)
+        _             => false
+
+// A token that is part of the line's text: not trivia, not layout.
+fn is_text_tok(t: NsyToken) -> Bool
+    match t.kind
+        NsyTkEof => false
+        _        => not nsytoken.is_trivia(t) and not nsytoken.is_layout(t) and not nsytoken.is_fault(t)
+
+// The place an offset is in a string token, if it is inside a hole or the
+// literal text, else `None`.
+fn string_place(t: NsyToken, offset: Int) -> ?NsyPlace
+    match t.kind
+        NsyTkStr(form, segs) =>
+            if offset <= t.span.start or offset >= t.span.stop
+                return None
+            for sg in segs
+                match sg
+                    NsySegHole(sp, ts) =>
+                        if offset >= sp.start and offset <= sp.stop
+                            return Some(place(NsyPlStrHole, ""))
+                    NsySegLit(sp)      => ()
+            Some(place(NsyPlProse, ""))
+        _                    => None
+
+// The text of the source line that holds `offset`, up to the offset.
+fn line_before(src: NsySource, offset: Int) -> Str
+    let sp = line_at(src, offset)
+    nsytoken.slice(src, NsySpan { start: sp.start, stop: offset })
+
+fn leading_spaces(text: Str) -> Int
+    var n = 0
+    while n < str.len(text) and str.byte_at_or(text, n, 0) == ' '
+        n = n + 1
+    n
+
+// The first word of the nearest earlier line indented less than `indent`,
+// or `""`: the header of the block the offset's line is in.
+fn header_word(src: NsySource, offset: Int, indent: Int) -> Str
+    var line = line_of(src, offset) - 1
+    while line >= 1
+        let text = nsytoken.slice(src, nsytoken.line_span(src, line) ?? NsySpan { start: 0, stop: 0 })
+        if str.trim(text) != "" and leading_spaces(text) < indent
+            let words = str.split(str.trim(text), " ")
+            return words[0]
+        line = line - 1
+    ""
+
+// The matching opener for the closer at `k`, scanning back, or -1.
+fn opener_of(sig: [NsyToken], k: Int) -> Int
+    var depth = 0
+    var i = k
+    while i >= 0
+        let t = sig[i]
+        if is_close(t)
+            depth = depth + 1
+        else if is_open(t)
+            depth = depth - 1
+            if depth == 0
+                return i
+        i = i - 1
+    -1
+
+// Where the receiver of a `.` at `dot` begins: back over names, calls and
+// subscripts joined by dots.
+fn receiver_start(sig: [NsyToken], dot: Int) -> Int
+    var start = sig[dot].span.start
+    var k = dot - 1
+    while k >= 0
+        let t = sig[k]
+        if is_close(t)
+            let o = opener_of(sig, k)
+            if o < 0
+                return start
+            start = sig[o].span.start
+            k = o - 1
+        else if is_word_tok(t)
+            start = t.span.start
+            k = k - 1
+            if k >= 0 and (is_punct(sig[k], NsyPuDot) or is_punct(sig[k], NsyPuSafeDot))
+                k = k - 1
+            else
+                return start
+        else
+            return start
+    start
+
+// The place an offset is in.
+//
+// A `:` is read by what encloses it.  After a parameter or field name it
+// starts a type.  Inside a postfix `[…]`, the brackets that follow an
+// expression, it separates the bounds of a slice, so `xs[1:` asks for an
+// expression.  A `[` that starts a list literal or a list type is not
+// postfix.
+//
+// ```novo
+// use nsytoken
+// use nsylex
+// use nsyquery
+//
+// fn main() [io]
+//     let s = nsytoken.source("let x = \n")
+//     let p = nsyquery.place_at(s, nsylex.lex(s), 8)
+//     println("${p.kind == NsyPlExpr}")
+// ```
+pub fn place_at(src: NsySource, toks: [NsyToken], offset: Int) -> NsyPlace
+    // Inside a comment or a string: prose, or a hole.
+    for t in toks
+        if is_comment_tok(t) and offset > t.span.start and offset <= t.span.stop
+            return place(NsyPlProse, "")
+        match string_place(t, offset)
+            Some(p) =>
+                return p
+            None    => ()
+    // The word being typed, and the text tokens of the line before it.
+    var cut = offset
+    var prefix = ""
+    for t in toks
+        if is_word_tok(t) and t.span.start < offset and offset <= t.span.stop
+            prefix = nsytoken.slice(src, NsySpan { start: t.span.start, stop: offset })
+            cut = t.span.start
+    var sig: [NsyToken] = []
+    // A layout token ends the line it sits on, so it starts a new line for the
+    // cursor only when a newline byte lies between the two. The lexer closes
+    // the last line where its last token ends, which is before any spaces
+    // typed after it.
+    for t in toks
+        if is_text_tok(t) and t.span.stop <= cut
+            list.push(sig, t)
+        else if nsytoken.is_layout(t) and t.span.stop <= cut and str.contains(nsytoken.slice(src, NsySpan { start: t.span.stop, stop: cut }), "\n")
+            sig = []
+    place_from(src, sig, offset, prefix, cut)
+
+fn place_from(src: NsySource, sig: [NsyToken], offset: Int, prefix: Str, cut: Int) -> NsyPlace
+    let before = line_before(src, cut)
+    let indent = leading_spaces(before)
+    if list.len(sig) == 0
+        if indent == 0 and str.trim(before) == ""
+            return place(NsyPlDeclaration, prefix)
+        if header_word(src, offset, indent) == "match"
+            return place(NsyPlPattern, prefix)
+        return place(NsyPlExpr, prefix)
+    let first = sig[0]
+    var head = 0
+    if is_kw(first, NsyKwPub)
+        head = 1
+    if list.len(sig) > head and is_kw(sig[head], NsyKwUse)
+        return place(NsyPlUsePath, prefix)
+    let last = sig[list.len(sig) - 1]
+    if is_punct(last, NsyPuAt)
+        return place(NsyPlAnnotation, prefix)
+    if is_punct(last, NsyPuDot) or is_punct(last, NsyPuSafeDot)
+        let from = receiver_start(sig, list.len(sig) - 1)
+        return NsyPlace { kind: NsyPlMember,
+            receiver: NsySpan { start: from, stop: last.span.start },
+            prefix: prefix }
+    let open_idx = innermost_open(sig)
+    let is_fn_line = line_is_fn(sig)
+    if open_idx >= 0 and is_punct(sig[open_idx], NsyPuLBracket) and is_fn_line and open_idx > 0 and is_punct(sig[open_idx - 1], NsyPuRParen)
+        return place(NsyPlEffectLabel, prefix)
+    if is_punct(last, NsyPuColon)
+        return place(colon_place(sig, open_idx, is_fn_line), prefix)
+    if is_punct(last, NsyPuArrow) or is_kw(last, NsyKwAs)
+        return place(NsyPlType, prefix)
+    if is_punct(last, NsyPuLt) and list.len(sig) > 1 and is_ident_tok(sig[list.len(sig) - 2])
+        return place(NsyPlType, prefix)
+    if is_kw(last, NsyKwLet) or is_kw(last, NsyKwVar) or is_kw(last, NsyKwFor) or is_kw(last, NsyKwMut)
+        return place(NsyPlPattern, prefix)
+    if (is_punct(last, NsyPuLParen) or is_punct(last, NsyPuComma)) and open_idx >= 0 and is_fn_line and is_punct(sig[open_idx], NsyPuLParen) and open_count(sig) == 1
+        return place(NsyPlPattern, prefix)
+    if is_kw(last, NsyKwPub)
+        return place(NsyPlDeclaration, prefix)
+    place(NsyPlExpr, prefix)
+
+// Is this line a function header: `fn`, `pub fn`, `async fn`?
+fn line_is_fn(sig: [NsyToken]) -> Bool
+    for t in sig
+        if is_kw(t, NsyKwFn)
+            return true
+        if not (is_kw(t, NsyKwPub) or is_kw(t, NsyKwAsync) or is_kw(t, NsyKwConst))
+            return false
+    false
+
+// The index of the innermost bracket still open at the end of `sig`, or -1.
+fn innermost_open(sig: [NsyToken]) -> Int
+    var stack: [Int] = []
+    for i in list.range(0, list.len(sig))
+        if is_open(sig[i])
+            list.push(stack, i)
+        else if is_close(sig[i]) and list.len(stack) > 0
+            stack = list.slice(stack, 0, list.len(stack) - 1)
+    if list.len(stack) == 0
+        return -1
+    stack[list.len(stack) - 1]
+
+fn open_count(sig: [NsyToken]) -> Int
+    var n = 0
+    for t in sig
+        if is_open(t)
+            n = n + 1
+        else if is_close(t)
+            n = n - 1
+    n
+
+// What a `:` asks for, by the bracket that encloses it.
+fn colon_place(sig: [NsyToken], open_idx: Int, is_fn_line: Bool) -> NsyPlaceKind
+    if open_idx < 0
+        return NsyPlType
+    let o = sig[open_idx]
+    if is_punct(o, NsyPuLBracket)
+        if open_idx > 0 and postfix_before(sig[open_idx - 1])
+            return NsyPlExpr
+        return NsyPlType
+    if is_punct(o, NsyPuLParen) and is_fn_line and open_count(sig) == 1
+        return NsyPlType
+    NsyPlExpr
+
+// Can a `[` after this token be a subscript or a slice?
+fn postfix_before(t: NsyToken) -> Bool
+    if is_ident_tok(t)
+        return true
+    is_punct(t, NsyPuRParen) or is_punct(t, NsyPuRBracket) or is_punct(t, NsyPuRBrace)
+
+// ── the file, summarised ────────────────────────────────────────────
+
+// One entry of a document outline.
+//
+// `children` nests, so an `impl`'s methods hang under it and a struct's
+// fields under the struct.  `selection` is the span of the NAME alone and
+// `span` the whole declaration: the two an editor needs to both highlight a
+// row and reveal the right lines when it is clicked.
+pub struct NsyOutlineItem
+    name: Str
+    kind: NsySymKind
+    span: NsySpan
+    selection: NsySpan
+    detail: Str
+    children: [NsyOutlineItem]
+
+// The span of the first identifier called `name` inside `sp`, after a
+// keyword when the name follows one.
+fn name_span(toks: [NsyToken], src: NsySource, sp: NsySpan, name: Str) -> NsySpan
+    var prev_kw = false
+    for t in toks
+        if t.span.start >= sp.start and t.span.stop <= sp.stop
+            if is_ident_tok(t) and prev_kw and nsytoken.slice(src, t.span) == name
+                return t.span
+            prev_kw = is_word_tok(t) and not is_ident_tok(t)
+    for t in toks
+        if t.span.start >= sp.start and t.span.stop <= sp.stop and is_ident_tok(t) and nsytoken.slice(src, t.span) == name
+            return t.span
+    NsySpan { start: sp.start, stop: sp.start }
+
+fn item(src: NsySource, toks: [NsyToken], name: Str, kind: NsySymKind, sp: NsySpan, detail: Str,
+        children: [NsyOutlineItem]) -> NsyOutlineItem
+    NsyOutlineItem { name: name, kind: kind, span: sp, selection: name_span(toks, src, sp, name),
+                     detail: detail, children: children }
+
+fn signature_of(src: NsySource, f: NsyFn) -> Str
+    let b = str.builder_new()
+    nsyprint.print_signature(b, src, f, nsyprint.compact())
+    let out = str.builder_to_str(b)
+    str.builder_drop(b)
+    out
+
+fn fn_item(src: NsySource, toks: [NsyToken], f: NsyFn, kind: NsySymKind) -> NsyOutlineItem
+    item(src, toks, f.name, kind, f.span, signature_of(src, f), [])
+
+fn variant_items(src: NsySource, toks: [NsyToken], vs: [NsyVariant]) -> [NsyOutlineItem]
+    var out: [NsyOutlineItem] = []
+    for v in vs
+        list.push(out, item(src, toks, v.name, NsySymVariant, v.span, "", []))
+    out
+
+fn error_variant_items(src: NsySource, toks: [NsyToken], vs: [NsyErrorVariant]) -> [NsyOutlineItem]
+    var out: [NsyOutlineItem] = []
+    for v in vs
+        list.push(out, item(src, toks, v.name, NsySymVariant, v.span, v.code, []))
+    out
+
+fn outline_decl(src: NsySource, toks: [NsyToken], d: NsyDecl, var out: [NsyOutlineItem])
+    match d.kind
+        NsyDcFn(f)             => list.push(out, fn_item(src, toks, f, NsySymFn))
+        NsyDcStruct(s)         =>
+            var fields: [NsyOutlineItem] = []
+            for f in s.fields
+                list.push(fields, item(src, toks, f.name, NsySymField, f.span, nsyast.type_text(f.ty), []))
+            list.push(out, item(src, toks, s.name, NsySymStruct, d.span, "struct", fields))
+        NsyDcEnum(en)          =>
+            list.push(out,
+                item(src, toks, en.name, NsySymEnum, d.span, "enum", variant_items(src, toks, en.variants)))
+        NsyDcErrorKind(ek)     =>
+            list.push(out, item(src,
+                toks,
+                ek.name,
+                NsySymEnum,
+                d.span,
+                "error_kind",
+                error_variant_items(src, toks, ek.variants)))
+        NsyDcStateMachine(m)   =>
+            list.push(out, item(src,
+                toks,
+                m.name,
+                NsySymStruct,
+                d.span,
+                "state_machine",
+                variant_items(src, toks, m.states)))
+        NsyDcRegister(r)       => list.push(out, item(src, toks, r.name, NsySymDevice, d.span, "register", []))
+        NsyDcPeripheral(p)     => list.push(out, item(src, toks, p.name, NsySymDevice, d.span, "peripheral", []))
+        NsyDcPeripheralType(p) => list.push(out, item(src, toks, p.name, NsySymDevice, d.span, "peripheral_type", []))
+        NsyDcMemoryMap(m)      => list.push(out, item(src, toks, m.name, NsySymDevice, d.span, "memory_map", []))
+        NsyDcVectorTable(vt)   => list.push(out, item(src, toks, vt.arch, NsySymDevice, d.span, "vector_table", []))
+        NsyDcBsp(b)            => list.push(out, item(src, toks, b.name, NsySymDevice, d.span, "bsp", []))
+        NsyDcTrait(t)          => list.push(out, item(src, toks, t.name, NsySymTrait, d.span, "trait", trait_items(src, toks, t)))
+        NsyDcImpl(im)          => list.push(out, impl_item(src, toks, im, d.span))
+        NsyDcUse(u)            => ()
+        NsyDcPrompt(p)         => list.push(out, item(src, toks, p.name, NsySymFn, d.span, "prompt", []))
+        NsyDcAlias(a)          => list.push(out, item(src, toks, a.name, NsySymAlias, d.span, nsyast.type_text(a.ty), []))
+        NsyDcFrame(f)          => list.push(out, item(src, toks, f.name, NsySymDevice, d.span, "frame", []))
+        NsyDcConst(c)          => list.push(out, item(src, toks, c.name, NsySymConst, d.span, "const", []))
+        NsyDcStatic(s)         => list.push(out, item(src, toks, s.name, NsySymStatic, d.span, "static", []))
+        NsyDcWhen(c)           => ()
+        NsyDcStmt(s)           => outline_stmt(src, toks, s, var out)
+        NsyDcError             => ()
+
+fn outline_stmt(src: NsySource, toks: [NsyToken], s: NsyStmt, var out: [NsyOutlineItem])
+    match s.kind
+        NsyStLet(n, m, t, x) => list.push(out, item(src, toks, n, NsySymConst, s.span, "let", []))
+        NsyStVar(n, t, x)    => list.push(out, item(src, toks, n, NsySymVar, s.span, "var", []))
+        _                    => ()
+
+fn trait_items(src: NsySource, toks: [NsyToken], t: NsyTrait) -> [NsyOutlineItem]
+    var out: [NsyOutlineItem] = []
+    for m in t.members
+        match m
+            NsyTmSig(g)     => list.push(out, item(src, toks, g.name, NsySymMethod, g.span, "", []))
+            NsyTmDefault(f) => list.push(out, fn_item(src, toks, f, NsySymMethod))
+    out
+
+// An impl is labelled `impl Trait for Target`, or `impl Target`, and its
+// methods hang under it.
+fn impl_item(src: NsySource, toks: [NsyToken], im: NsyImpl, sp: NsySpan) -> NsyOutlineItem
+    var label = "impl " + nsyast.type_text(im.target)
+    if im.trait_name != ""
+        label = "impl " + im.trait_name + " for " + nsyast.type_text(im.target)
+    var methods: [NsyOutlineItem] = []
+    for f in im.fns
+        list.push(methods, fn_item(src, toks, f, NsySymMethod))
+    NsyOutlineItem { name: label, kind: NsySymStruct, span: sp,
+                     selection: name_span(toks, src, sp, nsyast.impl_target_key(im.target)),
+                     detail: "impl", children: methods }
+
+// The outline of a file.
+//
+// ```novo
+// use nsytoken
+// use nsyparse
+// use nsyquery
+//
+// fn main() [io]
+//     let s = nsytoken.source("struct P\n    x: Int\n")
+//     println("${nsyquery.outline(s, nsyparse.parse(s).tree)[0].name}")
+// ```
+pub fn outline(src: NsySource, tree: NsyTree) -> [NsyOutlineItem]
+    let toks = nsytoken.without_trivia(nsylex.lex(src))
+    var out: [NsyOutlineItem] = []
+    for d in tree.decls
+        outline_decl(src, toks, d, var out)
+    out
+
+fn line_of(src: NsySource, offset: Int) -> Int
+    nsytoken.line_col(src, offset).line
+
+// The spans an editor can fold: every indented block, every bracketed run
+// that spans lines, and every run of three or more comment lines.
+pub fn fold_ranges(src: NsySource, toks: [NsyToken]) -> [NsySpan]
+    var out: [NsySpan] = []
+    var blocks: [Int] = []
+    var brackets: [Int] = []
+    var run_start = -1
+    var run_stop = 0
+    var run_lines = 0
+    for t in toks
+        match t.kind
+            NsyTkIndent => list.push(blocks, t.span.start)
+            NsyTkDedent =>
+                if list.len(blocks) > 0
+                    let from = blocks[list.len(blocks) - 1]
+                    blocks = list.slice(blocks, 0, list.len(blocks) - 1)
+                    list.push(out, NsySpan { start: from, stop: t.span.start })
+            _           => ()
+        if is_open(t)
+            list.push(brackets, t.span.start)
+        else if is_close(t) and list.len(brackets) > 0
+            let from = brackets[list.len(brackets) - 1]
+            brackets = list.slice(brackets, 0, list.len(brackets) - 1)
+            if line_of(src, from) != line_of(src, t.span.stop)
+                list.push(out, NsySpan { start: from, stop: t.span.stop })
+        if is_comment_tok(t) and is_line_comment(t)
+            if run_start < 0
+                run_start = t.span.start
+                run_lines = 0
+            run_stop = t.span.stop
+            run_lines = run_lines + 1
+        else if not nsytoken.is_layout(t)
+            if run_lines >= 3
+                list.push(out, NsySpan { start: run_start, stop: run_stop })
+            run_start = -1
+            run_lines = 0
+    out
+
+fn is_line_comment(t: NsyToken) -> Bool
+    match t.kind
+        NsyTkTrivia(tr) => tr == NsyTrLineComment or tr == NsyTrHashComment
+        _               => false
+
+fn is_name_byte(b: Int) -> Bool
+    b >= 'a' and b <= 'z' or b >= 'A' and b <= 'Z' or b >= '0' and b <= '9' or b == '_'
+
+// The word the offset is in or touches, as a span, or an empty one.
+fn word_at(src: NsySource, offset: Int) -> NsySpan
+    var lo = offset
+    var hi = offset
+    while lo > 0 and is_name_byte(str.byte_at_or(src.text, lo - 1, 0))
+        lo = lo - 1
+    while hi < str.len(src.text) and is_name_byte(str.byte_at_or(src.text, hi, 0))
+        hi = hi + 1
+    NsySpan { start: lo, stop: hi }
+
+fn line_at(src: NsySource, offset: Int) -> NsySpan
+    nsytoken.line_span(src, line_of(src, offset)) ?? NsySpan { start: offset, stop: offset }
+
+// Where to put a span among the ranges so far: growing, with no repeat.
+fn add_range(var out: [NsySpan], sp: NsySpan)
+    if nsytoken.span_len(sp) == 0
+        return
+    var at = 0
+    while at < list.len(out) and nsytoken.span_len(out[at]) < nsytoken.span_len(sp)
+        at = at + 1
+    if at < list.len(out) and out[at].start == sp.start and out[at].stop == sp.stop
+        return
+    out = list.concat(list.concat(list.slice(out, 0, at), [sp]), list.slice(out, at, list.len(out)))
+
+// The spans "expand selection" walks through at an offset, innermost first.
+//
+// The path's spans, plus two an editor wants that are not nodes: the WORD
+// at the offset, and the line.
+pub fn selection_ranges(src: NsySource, tree: NsyTree, offset: Int) -> [NsySpan]
+    var out: [NsySpan] = []
+    add_range(var out, word_at(src, offset))
+    for n in path_at(tree, offset).nodes
+        add_range(var out, node_span(n))
+    add_range(var out, line_at(src, offset))
+    out
+
+// ── names ───────────────────────────────────────────────────────────
+
+// Every declaration of a name in a resolved file.
+pub fn definitions(res: NsyResolution, name: Str) -> [NsySymbol]
+    var out: [NsySymbol] = []
+    for b in res.bindings
+        if b.is_def and b.name == name
+            out = list.concat(out, [b.symbol])
+    out
+
+// Every occurrence bound to a given declaration, by the declaration's own
+// span.
+//
+// Keyed by the DECLARATION's span rather than by the name, for the reason
+// `nsycheck.references_at` gives: two `x`es in two functions are two
+// answers, and a rename that matched on the name would edit both.
+pub fn references(res: NsyResolution, declared_at: NsySpan) -> [NsyBinding]
+    var out: [NsyBinding] = []
+    for b in res.bindings
+        if b.symbol.span.start == declared_at.start and b.symbol.span.stop == declared_at.stop and nsytoken.span_len(declared_at) > 0
+            list.push(out, b)
+    out
+
+// The declaration an offset refers to: go-to-definition.
+pub fn definition_at(res: NsyResolution, offset: Int) -> ?NsySymbol
+    match nsycheck.binding_at(res, offset)
+        Some(b) => Some(b.symbol)
+        None    => None
+
+// Every span a rename at `offset` has to edit, the declaration included, in
+// source order.
+//
+// One list and not two, because a rename that edited the references and
+// forgot the declaration leaves a file that does not compile. Empty when the
+// offset is on nothing renameable: a keyword, a literal, a name from another
+// module whose source this file does not have.
+pub fn rename_spans(res: NsyResolution, offset: Int) -> [NsySpan]
+    var out: [NsySpan] = []
+    match nsycheck.binding_at(res, offset)
+        None    => out
+        Some(b) =>
+            if nsytoken.span_len(b.symbol.span) == 0
+                return out
+            for r in nsycheck.references_at(res, offset)
+                list.push(out, r.span)
+            out
+
+// ── doc comments ────────────────────────────────────────────────────
+
+fn only_blank_before(src: NsySource, offset: Int) -> Bool
+    str.trim(line_before(src, offset)) == ""
+
+// The doc comment attached to a declaration, as a span, or `None`.
+//
+// A POSITION FACT, because novo-lang has no `///` marker: a doc comment is
+// an ordinary comment that a declaration follows. The rule is the one
+// `novo doc` already applies: the unbroken run of `//` lines immediately
+// above the declaration, annotations included, with no blank line between
+// the run and what it documents.
+//
+// Needs the token stream, because the parser does not thread trivia.
+pub fn doc_comment(src: NsySource, toks: [NsyToken], span: NsySpan) -> ?NsySpan
+    match nsytoken.index_at(toks, span.start)
+        None    => None
+        Some(i) =>
+            var k = i
+            if toks[k].span.start >= span.start
+                k = k - 1
+            var first = -1
+            var last = -1
+            while k >= 0
+                let t = toks[k]
+                if nsytoken.is_layout(t)
+                    k = k - 1
+                else if is_line_comment(t) and only_blank_before(src, t.span.start)
+                    if last < 0
+                        last = k
+                    first = k
+                    k = k - 1
+                else
+                    k = 0 - 1
+            if first < 0
+                return None
+            Some(NsySpan { start: toks[first].span.start, stop: toks[last].span.stop })
+
+// One line of a doc comment without its marker: the `//` and one space.
+fn unmark(line: Str) -> Str
+    let t = str.trim_start(line)
+    if str.starts_with(t, "// ")
+        return str.slice(t, 3, str.len(t))
+    if str.starts_with(t, "//")
+        return str.slice(t, 2, str.len(t))
+    t
+
+// The doc comment's text with the `//` markers and one leading space
+// stripped from each line: what a hover renders.
+pub fn doc_text(src: NsySource, sp: NsySpan) -> Str
+    var lines: [Str] = []
+    for l in str.split(nsytoken.slice(src, sp), "\n")
+        list.push(lines, unmark(l))
+    list.join(lines, "\n")
+
+// The example blocks in a doc comment, as spans of their CONTENTS.
+//
+// A doctest's source, which `novo doc` compiles and a package audit counts.
+// Spans rather than text, so a diagnostic raised inside an example can be
+// reported at its real position in the file it was written in. A span runs
+// from the first content line, after its marker, to the end of the last; the
+// markers of the lines between are inside it.
+pub fn doc_examples(src: NsySource, sp: NsySpan) -> [NsySpan]
+    var out: [NsySpan] = []
+    var at = sp.start
+    var open_at = -1
+    var last_stop = 0
+    for l in str.split(nsytoken.slice(src, sp), "\n")
+        let line_start = at
+        let line_stop = at + str.len(l)
+        let body = unmark(l)
+        if str.starts_with(body, "```")
+            if open_at < 0
+                open_at = -2
+            else
+                if open_at >= 0
+                    list.push(out, NsySpan { start: open_at, stop: last_stop })
+                open_at = -1
+        else if open_at == -2
+            open_at = line_start + (str.len(l) - str.len(body))
+            last_stop = line_stop
+        else if open_at >= 0
+            last_stop = line_stop
+        at = line_stop + 1
+    out
