@@ -1,0 +1,30 @@
+// uses_tool.nv — list the places a file uses a local, a parameter or a
+// function of its own.
+//
+//   novo run tests/uses_tool.nv -- STDLIB_ROWS PRELUDE_ROWS FILE
+//
+// One line per use: `<kind> <start> <stop> <name>`, kind being local, param
+// or fn.  tests/diff_names.py renames a use to a name nothing declares and
+// asks the compiler and this package whether they notice.
+
+use std.fs
+use std.env
+use nsytoken
+use nsyparse
+use nsycheck
+
+fn kind_word(k: NsySymKind) -> Str
+    match k
+        NsySymLocal => "local"
+        NsySymParam => "param"
+        NsySymFn    => "fn"
+        _           => ""
+
+fn main() [io, fs]
+    let args = env.args()
+    let src = nsytoken.source(fs.read(args[1]) ?? "")
+    let res = nsycheck.resolve(src, nsyparse.parse(src).tree, nsycheck.empty_table())
+    for b in res.bindings
+        let k = kind_word(b.symbol.kind)
+        if k != "" and not b.is_def and nsytoken.span_len(b.span) > 0 and nsytoken.slice(src, b.span) == b.name
+            println("${k} ${b.span.start} ${b.span.stop} ${b.name}")

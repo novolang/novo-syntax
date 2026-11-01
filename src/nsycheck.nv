@@ -1,0 +1,1602 @@
+// nsycheck.nv — what every name in a file refers to.
+//
+// THE SIGNATURE TABLE IS AN ARGUMENT, NOT A MODULE IN HERE.  The
+// compiler's harness carries generated modules with the standard
+// library's signatures in them.  That is right for a harness whose job is
+// to agree with one compiler build. It is wrong for a published package:
+// it pins the package to one release, it puts thousands of lines of
+// generated data in the public surface that no consumer can correct, and
+// it answers the wrong question, because what a language server resolves
+// is a PROJECT, with its own modules and the dependencies its lock file
+// pins, which no table inside a package can contain.
+//
+// So `NsySigTable` is a value the caller builds and hands in.
+// `table_of_tree` builds the half that comes from parsed source, which is
+// every module in the project and every dependency whose sources are on
+// disk. A caller with a compiler in the same process fills the standard
+// library's half from the registry it already holds, with `table_from`.
+// A caller with neither passes `empty_table()` and gets resolution of
+// everything the file itself declares, and a fault for what it cannot
+// find.
+//
+// THIS IS NOT A TYPE CHECKER. Inference, trait selection, monomorphisation
+// and the error-type bound are the compiler's, and a package that did
+// half of them would be a second authority saying something slightly
+// different from `novo build`. What is answered here is RESOLUTION: every
+// name occurrence bound to the declaration it names, every declaration
+// indexed, every impl filed under the key a lookup uses. A name after a
+// `.` whose receiver is a value (a field read, a method call) needs the
+// receiver's type, so it is left unbound and is not a fault.
+//
+// A module is known by the LAST segment of its path: `use std.str` makes
+// the module `str`, and a table's symbols carry `"str"` as their module.
+
+use std.str
+use std.list
+use nsytoken
+use nsylex
+use nsyast
+
+// ── symbols ─────────────────────────────────────────────────────────
+
+// What kind of thing a name names.
+pub enum NsySymKind
+    NsySymFn
+    NsySymStruct
+    NsySymEnum
+    NsySymVariant
+    NsySymTrait
+    NsySymAlias
+    NsySymConst
+    NsySymStatic
+    // A `var` at file level, which is module state; reading or writing it
+    // costs `[mutate]`.
+    NsySymVar
+    NsySymModule
+    NsySymField
+    NsySymMethod
+    NsySymAssocType
+    // A `let`, `var` or pattern binding.
+    NsySymLocal
+    NsySymParam
+    NsySymTypeParam
+    // A `register`, `peripheral`, `memory_map`, `vector_table`, `bsp`
+    // or `frame` declaration.
+    NsySymDevice
+
+// One declared thing.
+//
+// `span` is where it was DECLARED, and an empty span means "declared
+// somewhere this table does not have source for": a standard library
+// function a caller supplied, a dependency resolved from a manifest. A
+// go-to-definition reports that as "no source available" rather than
+// jumping to offset zero of the file being edited.
+//
+// `min_args` and `max_args` are the number of arguments a call may pass,
+// not counting `self`, and both are -1 when the table does not know.
+pub struct NsySymbol
+    // The unqualified name.
+    name: Str
+    kind: NsySymKind
+    // The module it lives in, such as `"str"`, or `""` for something
+    // declared in the file being resolved.
+    module: Str
+    // The type or trait a field, method, variant or associated type
+    // belongs to; `""` otherwise.
+    owner: Str
+    // The declared type: the field's type, a constant's, or a function's
+    // result.
+    ty: ?NsyType
+    // The declared effect clause, for a function or a method.
+    effects: NsyEffects
+    is_pub: Bool
+    span: NsySpan
+    min_args: Int
+    max_args: Int
+
+// One impl, filed under the key a lookup uses.
+//
+// `target_key` is `nsyast.impl_target_key` of the written target. It is
+// stored because a table is built once and searched many times; `target`
+// is kept beside it because a diagnostic prints the type the author
+// wrote, not the key.
+pub struct NsyImplEntry
+    trait_name: Str
+    target_key: Str
+    target: NsyType
+    module: Str
+    methods: [NsySymbol]
+    effects: NsyEffects
+    span: NsySpan
+
+// Everything resolution can look up.
+//
+// `sorted` is the permutation of `symbols` in name order, so a lookup is
+// a binary search rather than a scan. Every constructor here builds it.
+pub struct NsySigTable
+    symbols: [NsySymbol]
+    sorted: [Int]
+    impls: [NsyImplEntry]
+
+fn no_span() -> NsySpan
+    NsySpan { start: 0, stop: 0 }
+
+fn no_effects() -> NsyEffects
+    NsyEffects { labels: [], written: false, span: no_span() }
+
+// A symbol with the fields a caller usually has: a name, a kind and a
+// module. The rest are empty and the argument counts unknown.
+//
+// ```novo
+// use nsycheck
+//
+// fn main() [io]
+//     let s = nsycheck.symbol("trim", NsySymFn, "str")
+//     println("${s.name} ${s.module} ${s.min_args}")
+// ```
+pub fn symbol(name: Str, kind: NsySymKind, module: Str) -> NsySymbol
+    NsySymbol { name: name, kind: kind, module: module, owner: "", ty: None,
+                effects: no_effects(), is_pub: true, span: no_span(),
+                min_args: -1, max_args: -1 }
+
+// The order of `keys`, as indexes. The index is part of the sort key, so
+// equal names stay in the order they were added and the sort needs no
+// stability of its own.
+fn order_of(keys: [Str]) -> [Int]
+    var idx: [Int] = list.range(0, list.len(keys))
+    list.sort_by(idx, i => keys[i] + " " + str.pad_left(str.from_int(i), 9, "0"))
+    idx
+
+// A function symbol with the effect row the caller's registry records for
+// it, which `nsyeffect` charges to every call.
+pub fn symbol_with_effects(name: Str, module: Str, labels: [NsyEffectLabel]) -> NsySymbol
+    NsySymbol { name: name, kind: NsySymFn, module: module, owner: "", ty: None,
+                effects: NsyEffects { labels: labels, written: true, span: no_span() },
+                is_pub: true, span: no_span(), min_args: -1, max_args: -1 }
+
+fn names_of(symbols: [NsySymbol]) -> [Str]
+    var keys: [Str] = []
+    for s in symbols
+        list.push(keys, s.name)
+    keys
+
+// An empty table.  What a caller with no project context passes.
+//
+// ```novo
+// use nsycheck
+//
+// fn main() [io]
+//     println("${list.len(nsycheck.empty_table().symbols)}")
+// ```
+pub fn empty_table() -> NsySigTable
+    NsySigTable { symbols: [], sorted: [], impls: [] }
+
+// A table from symbols and impls, with its index built.  The way a
+// caller turns a compiler's registry into a table.
+pub fn table_from(symbols: [NsySymbol], impls: [NsyImplEntry]) -> NsySigTable
+    NsySigTable { symbols: symbols, sorted: order_of(names_of(symbols)), impls: impls }
+
+// The first position in `sorted` whose symbol is named `name` or later.
+fn lower_bound(table: NsySigTable, name: Str) -> Int
+    var lo = 0
+    var hi = list.len(table.sorted)
+    while lo < hi
+        let mid = (lo + hi) / 2
+        if table.symbols[table.sorted[mid]].name < name
+            lo = mid + 1
+        else
+            hi = mid
+    lo
+
+// Every symbol of that name, in any module, in the order they were added.
+//
+// ```novo
+// use nsycheck
+//
+// fn main() [io]
+//     let t = nsycheck.table_add(nsycheck.empty_table(), nsycheck.symbol("trim", NsySymFn, "str"))
+//     println("${list.len(nsycheck.table_find(t, "trim"))}")
+// ```
+pub fn table_find(table: NsySigTable, name: Str) -> [NsySymbol]
+    var out: [NsySymbol] = []
+    var at = lower_bound(table, name)
+    while at < list.len(table.sorted) and table.symbols[table.sorted[at]].name == name
+        list.push(out, table.symbols[table.sorted[at]])
+        at = at + 1
+    out
+
+// The symbol of that name in that module, or `None`.  A field, a method
+// or an associated type is not looked up this way, since a name there is
+// only unique inside its owner.
+pub fn table_find_in(table: NsySigTable, module: Str, name: Str) -> ?NsySymbol
+    for s in table_find(table, name)
+        if s.module == module and s.owner == ""
+            return Some(s)
+    None
+
+// One symbol added, the index kept in order.
+pub fn table_add(table: NsySigTable, sym: NsySymbol) -> NsySigTable
+    var at = lower_bound(table, sym.name)
+    while at < list.len(table.sorted) and table.symbols[table.sorted[at]].name == sym.name
+        at = at + 1
+    let n = list.len(table.symbols)
+    let head = list.slice(table.sorted, 0, at)
+    let tail = list.slice(table.sorted, at, list.len(table.sorted))
+    NsySigTable { symbols: list.concat(table.symbols, [sym]),
+                  sorted: list.concat(list.concat(head, [n]), tail),
+                  impls: table.impls }
+
+// Two tables as one, re-sorted.
+//
+// A name in both is kept TWICE rather than resolved here: which one wins
+// depends on the `use` declarations of the file being resolved, and a
+// merge that picked one would have decided it without them. `resolve` is
+// where the decision belongs, and `NsyCkAmbiguous` is what it says when
+// it cannot make it.
+pub fn table_merge(a: NsySigTable, b: NsySigTable) -> NsySigTable
+    table_from(list.concat(a.symbols, b.symbols), list.concat(a.impls, b.impls))
+
+// Every impl of `trait_name` for the type that key names.  `""` as the
+// trait is every impl, inherent ones included; `""` as the key is every
+// target.
+pub fn table_impls(table: NsySigTable, trait_name: Str, target_key: Str) -> [NsyImplEntry]
+    var out: [NsyImplEntry] = []
+    for e in table.impls
+        if (trait_name == "" or e.trait_name == trait_name) and (target_key == "" or e.target_key == target_key)
+            list.push(out, e)
+    out
+
+// ── the table a parsed file contributes ─────────────────────────────
+
+fn count_required(params: [NsyParam]) -> Int
+    var n = 0
+    for p in params
+        if p.name != "self" and is_none(p.default)
+            n = n + 1
+    n
+
+fn count_total(params: [NsyParam]) -> Int
+    var n = 0
+    for p in params
+        if p.name != "self"
+            n = n + 1
+    n
+
+fn is_none(x: ?NsyExpr) -> Bool
+    match x
+        Some(e) => false
+        None    => true
+
+fn fn_symbol(f: NsyFn, kind: NsySymKind, module: Str, owner: Str) -> NsySymbol
+    NsySymbol { name: f.name, kind: kind, module: module, owner: owner, ty: f.ret,
+                effects: f.effects, is_pub: f.is_pub, span: f.span,
+                min_args: count_required(f.params), max_args: count_total(f.params) }
+
+fn sig_symbol(g: NsyFnSig, module: Str, owner: Str) -> NsySymbol
+    NsySymbol { name: g.name, kind: NsySymMethod, module: module, owner: owner, ty: g.ret,
+                effects: g.effects, is_pub: true, span: g.span,
+                min_args: count_required(g.params), max_args: count_total(g.params) }
+
+fn plain(name: Str, kind: NsySymKind, module: Str, owner: Str, is_pub: Bool,
+         sp: NsySpan) -> NsySymbol
+    NsySymbol { name: name, kind: kind, module: module, owner: owner, ty: None,
+                effects: no_effects(), is_pub: is_pub, span: sp, min_args: -1, max_args: -1 }
+
+fn typed(name: Str, kind: NsySymKind, module: Str, owner: Str, ty: ?NsyType, is_pub: Bool,
+         sp: NsySpan) -> NsySymbol
+    NsySymbol { name: name, kind: kind, module: module, owner: owner, ty: ty,
+                effects: no_effects(), is_pub: is_pub, span: sp, min_args: -1, max_args: -1 }
+
+fn variant_symbols(vs: [NsyVariant], owner: Str, module: Str, var out: [NsySymbol])
+    for v in vs
+        list.push(out, plain(v.name, NsySymVariant, module, owner, true, v.span))
+
+fn register_symbols(rs: [NsyRegister], module: Str, var out: [NsySymbol])
+    for r in rs
+        list.push(out, plain(r.name, NsySymDevice, module, "", true, r.span))
+
+fn impl_symbols(im: NsyImpl, module: Str, var out: [NsySymbol], var impls: [NsyImplEntry])
+    let key = nsyast.impl_target_key(im.target)
+    var methods: [NsySymbol] = []
+    for f in im.fns
+        let m = fn_symbol(f, NsySymMethod, module, key)
+        list.push(methods, m)
+        list.push(out, m)
+    for a in im.assoc_types
+        list.push(out, plain(a.name, NsySymAssocType, module, key, true, a.span))
+    list.push(impls, NsyImplEntry { trait_name: im.trait_name, target_key: key, target: im.target,
+                                    module: module, methods: methods, effects: im.effects, span: im.span })
+
+fn trait_symbols(t: NsyTrait, module: Str, var out: [NsySymbol])
+    list.push(out, plain(t.name, NsySymTrait, module, "", t.is_pub, t.span))
+    for a in t.assoc_types
+        list.push(out, plain(a.name, NsySymAssocType, module, t.name, true, a.span))
+    for m in t.members
+        match m
+            NsyTmSig(g)     => list.push(out, sig_symbol(g, module, t.name))
+            NsyTmDefault(f) => list.push(out, fn_symbol(f, NsySymMethod, module, t.name))
+
+fn decl_symbols(d: NsyDecl, module: Str, var out: [NsySymbol], var impls: [NsyImplEntry])
+    match d.kind
+        NsyDcFn(f)             => list.push(out, fn_symbol(f, NsySymFn, module, ""))
+        NsyDcStruct(s)         =>
+            list.push(out, plain(s.name, NsySymStruct, module, "", s.is_pub, s.span))
+            for f in s.fields
+                list.push(out, typed(f.name, NsySymField, module, s.name, Some(f.ty), true, f.span))
+        NsyDcEnum(en)          =>
+            list.push(out, plain(en.name, NsySymEnum, module, "", en.is_pub, en.span))
+            variant_symbols(en.variants, en.name, module, var out)
+        NsyDcErrorKind(ek)     =>
+            list.push(out, plain(ek.name, NsySymEnum, module, "", true, ek.span))
+            for v in ek.variants
+                list.push(out, plain(v.name, NsySymVariant, module, ek.name, true, v.span))
+        NsyDcStateMachine(m)   =>
+            list.push(out, plain(m.name, NsySymStruct, module, "", true, m.span))
+            list.push(out, plain(m.name + "State", NsySymEnum, module, "", true, m.span))
+            list.push(out, plain(m.name + "Event", NsySymEnum, module, "", true, m.span))
+            variant_symbols(m.states, m.name, module, var out)
+            variant_symbols(m.events, m.name, module, var out)
+        NsyDcRegister(r)       => register_symbols([r], module, var out)
+        NsyDcPeripheral(p)     =>
+            list.push(out, plain(p.name, NsySymDevice, module, "", true, p.span))
+            register_symbols(p.registers, module, var out)
+        NsyDcPeripheralType(p) =>
+            list.push(out, plain(p.name, NsySymDevice, module, "", p.is_pub, p.span))
+        NsyDcMemoryMap(m)      => list.push(out, plain(m.name, NsySymDevice, module, "", true, m.span))
+        NsyDcVectorTable(vt)   => ()
+        NsyDcBsp(b)            => list.push(out, plain(b.name, NsySymDevice, module, "", true, b.span))
+        NsyDcTrait(t)          => trait_symbols(t, module, var out)
+        NsyDcImpl(im)          => impl_symbols(im, module, var out, var impls)
+        NsyDcUse(u)            => ()
+        NsyDcPrompt(p)         =>
+            list.push(out, NsySymbol { name: p.name, kind: NsySymFn, module: module, owner: "", ty: None,
+                                       effects: no_effects(), is_pub: true, span: p.span,
+                                       min_args: count_required(p.params), max_args: count_total(p.params) })
+        NsyDcAlias(a)          => list.push(out, typed(a.name, NsySymAlias, module, "", Some(a.ty), a.is_pub, a.span))
+        NsyDcFrame(f)          => list.push(out, plain(f.name, NsySymDevice, module, "", true, f.span))
+        NsyDcConst(c)          => list.push(out, typed(c.name, NsySymConst, module, "", c.ty, c.is_pub, c.span))
+        NsyDcStatic(s)         => list.push(out, plain(s.name, NsySymStatic, module, "", s.is_pub, s.span))
+        NsyDcWhen(c)           => ()
+        NsyDcStmt(s)           => stmt_symbols(s, module, var out)
+        NsyDcError             => ()
+
+// A `let` or `var` at file level is a module variable: script mode.
+fn stmt_symbols(s: NsyStmt, module: Str, var out: [NsySymbol])
+    match s.kind
+        NsyStLet(name, is_mut, ty, value) => list.push(out, typed(name, NsySymConst, module, "", ty, false, s.span))
+        NsyStVar(name, ty, value)         => list.push(out, typed(name, NsySymVar, module, "", ty, false, s.span))
+        _                                 => ()
+
+// The table a parsed file contributes: its declarations, its impls, and
+// its fields, variants and methods, all attributed to `module`.
+//
+// How a caller builds the project half of the table: one call per file,
+// then `table_merge`.
+//
+// ```novo
+// use nsytoken
+// use nsyparse
+// use nsycheck
+//
+// fn main() [io]
+//     let s = nsytoken.source("pub fn f()\n    pass\n")
+//     let t = nsycheck.table_of_tree(s, nsyparse.parse(s).tree, "m")
+//     println("${list.len(nsycheck.table_find(t, "f"))}")
+// ```
+pub fn table_of_tree(src: NsySource, tree: NsyTree, module: Str) -> NsySigTable
+    var syms: [NsySymbol] = []
+    var impls: [NsyImplEntry] = []
+    for d in tree.decls
+        decl_symbols(d, module, var syms, var impls)
+    table_from(syms, impls)
+
+// ── what resolution says ────────────────────────────────────────────
+
+// What went wrong at a name.
+pub enum NsyCheckKind
+    // Nothing in scope has this name.
+    NsyCkUnknownName
+    // A `use` path that names no module in the table.
+    NsyCkUnknownModule
+    // A field in a struct literal or a struct pattern that the struct
+    // does not declare. The fault's name is `Struct.field`.
+    NsyCkUnknownField
+    // A variant of a local enum that the enum does not have, written as
+    // `Enum.Variant`. The fault's name is `Enum.Variant`.
+    NsyCkUnknownVariant
+    // Two declarations of the same name at the top of one file.
+    NsyCkDuplicate
+    // A name that two `use`s both bring in, with nothing to choose
+    // between them.
+    NsyCkAmbiguous
+    // A call with the wrong number of arguments. The counts are on the
+    // fault.
+    NsyCkArity
+    // A declaration that shadows a prelude name. A warning rather than a
+    // refusal: it is legal, and it is the reason a program's `map` is
+    // not the one the reader expected.
+    NsyCkShadowsPrelude
+    // A `let`, `var` or parameter nothing reads.
+    NsyCkUnused
+
+// One resolution fault.
+//
+// `wanted` and `got` carry the two numbers an arity fault is about and
+// are zero for every other kind.
+pub struct NsyCheckFault
+    kind: NsyCheckKind
+    name: Str
+    span: NsySpan
+    wanted: Int
+    got: Int
+
+// One name occurrence, bound.
+//
+// The SYMBOL and not an index into a table: an index is a second fact
+// that has to stay in step with the table it points into.
+pub struct NsyBinding
+    span: NsySpan
+    name: Str
+    symbol: NsySymbol
+    // True where the occurrence is the declaration itself.
+    is_def: Bool
+
+// What a file's names refer to.
+//
+// `bindings` is in source order, so a query by offset is a binary search.
+pub struct NsyResolution
+    bindings: [NsyBinding]
+    faults: [NsyCheckFault]
+    // The table as this file sees it: `table` plus the file's own
+    // declarations.
+    scope: NsySigTable
+
+// The names the language makes available with no `use`: `println`, `Some`,
+// `Ok`, `Result`, the built-in types and the traits.  A LIST OF NAMES AND
+// NOT A TABLE: the names are the language's and stable, the signatures are
+// the standard library's and are not, so this module knows the first and
+// asks the caller for the second.
+//
+// ```novo
+// use nsycheck
+//
+// fn main() [io]
+//     println("${list.len(nsycheck.prelude_names()) > 0}")
+// ```
+pub fn prelude_names() -> [Str]
+    ["string_of_int", "string_of_bool", "string_of_float", "float_of_int", "int_of_float",
+     "int_of_string", "float_of_string", "addr_of", "all",
+     "Ring", "AtomicH", "ChannelH", "Mutex", "Spsc", "Notifier", "Io", "CoreStr", "VecStoreH",
+     "McpClientH", "LlmH", "LlmSessionH", "JsonValueH", "TomlValueH", "XmlNodeH", "Socket",
+     "ServerSocket", "Sock", "Tensor",
+     "println", "print", "assert", "assert_eq", "assert_ne", "assert_neq", "todo", "panic",
+     "unreachable", "dbg", "eprintln", "eprint",
+     "Some", "None", "Ok", "Err", "Option", "Result", "Ordering", "Less", "Equal", "Greater",
+     "Int", "Float", "Bool", "Str", "Unit", "Void", "Any", "Bytes", "Never", "Self",
+     "Int64", "Uint", "Char",
+     "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64", "usize", "isize",
+     "bf16", "fp16", "fp32", "u4",
+     "Vec", "Deque", "String", "Map", "Set", "Future", "Task", "Channel",
+     "Clone", "Close", "Codec", "Collection", "Connection", "Database", "Debug", "Default",
+     "Deserialize", "Deserializer", "Display", "Eq", "Error", "From", "Hash", "Into",
+     "Iterator", "Ord", "Parse", "Read", "Seek", "Serialize", "Serializer", "Write",
+     "IoError", "NetError", "ParseError", "CodecError", "DbError", "ChannelError",
+     "Duration", "Instant", "Date", "Tz", "Zoned", "BigInt", "Buffer", "Hex", "Base64",
+     "self"]
+
+fn is_prelude(name: Str) -> Bool
+    list.contains(prelude_names(), name)
+
+// ── the walker's state ──────────────────────────────────────────────
+
+struct Rs
+    var src: NsySource
+    var toks: [NsyToken]
+    var tab: NsySigTable
+    var modules: [Str]
+    var imp_names: [Str]
+    var imp_syms: [NsySymbol]
+    var lnames: [Str]
+    var lsyms: [NsySymbol]
+    var lused: [Bool]
+    var marks: [Int]
+    var gens: [Str]
+    var tree: NsyTree
+    var bindings: [NsyBinding]
+    var faults: [NsyCheckFault]
+
+fn is_type_kind(k: NsySymKind) -> Bool
+    k == NsySymStruct or k == NsySymEnum or k == NsySymTrait or k == NsySymAlias or k == NsySymDevice or k == NsySymAssocType
+
+// A kind a bare name can mean in an expression.
+fn is_value_kind(k: NsySymKind) -> Bool
+    not (k == NsySymField or k == NsySymMethod or k == NsySymAssocType or k == NsySymTypeParam)
+
+fn add_fault(var r: Rs, kind: NsyCheckKind, name: Str, sp: NsySpan, wanted: Int, got: Int)
+    list.push(r.faults, NsyCheckFault { kind: kind, name: name, span: sp, wanted: wanted, got: got })
+
+fn bind_at(var r: Rs, sp: NsySpan, name: Str, sym: NsySymbol, is_def: Bool)
+    if nsytoken.span_len(sp) > 0
+        list.push(r.bindings, NsyBinding { span: sp, name: name, symbol: sym, is_def: is_def })
+
+// The span of the first identifier called `name` inside `sp`.  With
+// `after_kw`, the one that follows a keyword, which is how a declaration's
+// own name is told from the names in its annotations.
+fn ident_in(r: Rs, sp: NsySpan, name: Str, after_kw: Bool) -> NsySpan
+    var k = nsytoken.index_at(r.toks, sp.start) ?? 0
+    var prev_kw = false
+    if k > 0
+        prev_kw = is_keyword_tok(r.toks[k - 1])
+    while k < list.len(r.toks) and r.toks[k].span.start < sp.stop
+        let t = r.toks[k]
+        if is_ident_tok(t) and nsytoken.slice(r.src, t.span) == name and (prev_kw or not after_kw) and t.span.start >= sp.start
+            return t.span
+        prev_kw = is_keyword_tok(t)
+        k = k + 1
+    no_span()
+
+fn is_ident_tok(t: NsyToken) -> Bool
+    match t.kind
+        NsyTkIdent => true
+        _          => false
+
+fn is_keyword_tok(t: NsyToken) -> Bool
+    match t.kind
+        NsyTkKeyword(kw) => true
+        _                => false
+
+// ── scopes ──────────────────────────────────────────────────────────
+
+fn push_scope(var r: Rs)
+    list.push(r.marks, list.len(r.lnames))
+
+fn pop_scope(var r: Rs)
+    let at = r.marks[list.len(r.marks) - 1]
+    r.marks = list.slice(r.marks, 0, list.len(r.marks) - 1)
+    for i in list.range(at, list.len(r.lnames))
+        if not r.lused[i] and not str.starts_with(r.lnames[i], "_")
+            add_fault(var r, NsyCkUnused, r.lnames[i], r.lsyms[i].span, 0, 0)
+    r.lnames = list.slice(r.lnames, 0, at)
+    r.lsyms = list.slice(r.lsyms, 0, at)
+    r.lused = list.slice(r.lused, 0, at)
+
+// Bind a local, with its declaring span found among the tokens of
+// `within`.  A name `_` binds nothing.
+fn declare(var r: Rs, name: Str, kind: NsySymKind, within: NsySpan, ty: ?NsyType)
+    if name == "_" or name == ""
+        return
+    let sp = ident_in(r, within, name, false)
+    let sym = typed(name, kind, "", "", ty, false, sp)
+    list.push(r.lnames, name)
+    list.push(r.lsyms, sym)
+    list.push(r.lused, kind == NsySymTypeParam or name == "self")
+    bind_at(var r, sp, name, sym, true)
+
+fn find_local(r: Rs, name: Str, types: Bool) -> Int
+    var i = list.len(r.lnames) - 1
+    while i >= 0
+        if r.lnames[i] == name
+            let isty = r.lsyms[i].kind == NsySymTypeParam
+            if isty == types
+                return i
+        i = i - 1
+    -1
+
+fn own_symbol(r: Rs, name: Str, types: Bool) -> ?NsySymbol
+    for s in table_find(r.tab, name)
+        if s.module == "" and (s.owner == "" or s.kind == NsySymVariant)
+            if types and is_type_kind(s.kind)
+                return Some(s)
+            if not types and is_value_kind(s.kind)
+                return Some(s)
+    None
+
+fn import_candidates(r: Rs, name: Str, types: Bool) -> [NsySymbol]
+    var out: [NsySymbol] = []
+    for i in list.range(0, list.len(r.imp_names))
+        let s = r.imp_syms[i]
+        if r.imp_names[i] == name and (types and is_type_kind(s.kind) or not types and (is_value_kind(s.kind) or s.kind == NsySymModule))
+            if not has_same(out, s)
+                list.push(out, s)
+    out
+
+fn has_same(xs: [NsySymbol], s: NsySymbol) -> Bool
+    for x in xs
+        if x.module == s.module and x.name == s.name and x.kind == s.kind and x.owner == s.owner
+            return true
+    false
+
+fn module_symbol(name: Str) -> NsySymbol
+    symbol(name, NsySymModule, name)
+
+fn prelude_symbol(r: Rs, name: Str) -> ?NsySymbol
+    match table_find_in(r.tab, "prelude", name)
+        Some(s) => Some(s)
+        None    =>
+            if is_prelude(name)
+                if str.lower(name) == name
+                    return Some(symbol(name, NsySymFn, "prelude"))
+                return Some(symbol(name, NsySymStruct, "prelude"))
+            None
+
+// The accessors and step functions a `register`, a `peripheral` or a
+// `state_machine` declaration makes are named from the declaration:
+// `register RNG_CONFIG` gives `rng_config_...`, and `state_machine Door`
+// gives `door_step`. A name that starts with one of those prefixes is the
+// declaration's, and is not looked for further.
+fn generated_prefixes(tree: NsyTree) -> [Str]
+    var out: [Str] = []
+    for d in tree.decls
+        match d.kind
+            NsyDcRegister(rg)      => list.push(out, str.lower(rg.name) + "_")
+            NsyDcPeripheral(p)     =>
+                list.push(out, str.lower(p.name) + "_")
+                for rg in p.registers
+                    list.push(out, str.lower(rg.name) + "_")
+            NsyDcPeripheralType(p) =>
+                list.push(out, str.lower(p.name) + "_")
+                for rg in p.registers
+                    list.push(out, str.lower(rg.name) + "_")
+            NsyDcStateMachine(m)   => list.push(out, str.lower(m.name) + "_")
+            NsyDcPrompt(p)         => list.push(out, "prompt_" + p.name)
+            _                      => ()
+    out
+
+fn is_generated(r: Rs, name: Str) -> Bool
+    for g in r.gens
+        if str.starts_with(name, g)
+            return true
+    false
+
+fn knows_module(r: Rs, name: Str) -> Bool
+    list.contains(r.modules, name)
+
+// Is `name` the front of some dotted module path, such as `core` of
+// `core.rt`?
+fn knows_prefix(r: Rs, name: Str) -> Bool
+    for m in r.modules
+        if str.starts_with(m, name + ".")
+            return true
+    false
+
+// The module path an expression spells, when it is a chain of names that
+// starts at a module: `uart` imported from `hal.uart` is `hal.uart`, and
+// `core.rt` is `core.rt`. A local or a declared name starts no such chain.
+fn module_path(r: Rs, e: NsyExpr) -> ?Str
+    match e.kind
+        NsyExVar(n)      =>
+            if find_local(r, n, false) >= 0 or has_own(r, n)
+                return None
+            for k in range_of(0, list.len(r.imp_names))
+                if r.imp_names[k] == n
+                    if r.imp_syms[k].kind == NsySymModule
+                        return Some(r.imp_syms[k].module)
+                    return None
+            if knows_module(r, n) or knows_prefix(r, n)
+                return Some(n)
+            None
+        NsyExField(x, n) =>
+            match module_path(r, x)
+                None    => None
+                Some(p) =>
+                    let full = p + "." + n
+                    if knows_module(r, full) or knows_prefix(r, full)
+                        return Some(full)
+                    None
+        _                => None
+
+fn range_of(a: Int, b: Int) -> [Int]
+    list.range(a, b)
+
+fn has_own(r: Rs, name: Str) -> Bool
+    match own_symbol(r, name, false)
+        Some(s) => true
+        None    => false
+
+// The symbol a bare name means, or `None`.  Locals first, then the file's
+// own declarations, then what `use` brought in, then the prelude, then a
+// module the table has. An ambiguous import is a fault and answers the
+// first.
+fn lookup(var r: Rs, name: Str, sp: NsySpan, types: Bool) -> ?NsySymbol
+    let li = find_local(r, name, types)
+    if li >= 0
+        r.lused[li] = true
+        return Some(r.lsyms[li])
+    match own_symbol(r, name, types)
+        Some(s) =>
+            return Some(s)
+        None    => ()
+    let cands = import_candidates(r, name, types)
+    if list.len(cands) > 1
+        add_fault(var r, NsyCkAmbiguous, name, sp, 0, 0)
+    if list.len(cands) > 0
+        return Some(cands[0])
+    match prelude_symbol(r, name)
+        Some(s) =>
+            return Some(s)
+        None    => ()
+    if knows_module(r, name) or not types and knows_prefix(r, name)
+        return Some(module_symbol(name))
+    if not types and is_generated(r, name)
+        return Some(symbol(name, NsySymFn, ""))
+    if not types
+        let ti = find_local(r, name, true)
+        if ti >= 0
+            return Some(r.lsyms[ti])
+    None
+
+// ── types ───────────────────────────────────────────────────────────
+
+fn resolve_type_name(var r: Rs, name: Str, sp: NsySpan)
+    let parts = str.split(name, ".")
+    if list.len(parts) > 1
+        resolve_qualified(var r, parts, name, sp)
+        return
+    match lookup(var r, name, sp, true)
+        Some(s) => bind_at(var r, sp, name, s, false)
+        None    => add_fault(var r, NsyCkUnknownName, name, sp, 0, 0)
+
+// `m.Point`: the module is looked up, then the member in the table.
+fn resolve_qualified(var r: Rs, parts: [Str], name: Str, sp: NsySpan)
+    let head = parts[0]
+    let member = parts[list.len(parts) - 1]
+    let msp = NsySpan { start: sp.stop - str.len(member), stop: sp.stop }
+    match lookup(var r, head, NsySpan { start: sp.start, stop: sp.start + str.len(head) }, false)
+        None    => add_fault(var r,
+            NsyCkUnknownName,
+            head,
+            NsySpan { start: sp.start, stop: sp.start + str.len(head) },
+            0,
+            0)
+        Some(m) =>
+            bind_at(var r, NsySpan { start: sp.start, stop: sp.start + str.len(head) }, head, m, false)
+            if m.kind == NsySymModule
+                match table_find_in(r.tab, m.module, member)
+                    Some(s) => bind_at(var r, msp, member, s, false)
+                    None    => add_fault(var r, NsyCkUnknownName, member, msp, 0, 0)
+
+fn resolve_types(var r: Rs, ts: [NsyType])
+    for t in ts
+        resolve_type(var r, t)
+
+fn resolve_opt_type(var r: Rs, t: ?NsyType)
+    match t
+        Some(x) => resolve_type(var r, x)
+        None    => ()
+
+fn resolve_type(var r: Rs, ty: NsyType)
+    match ty.kind
+        NsyTyName(n)              => resolve_type_name(var r, n, NsySpan { start: ty.span.start, stop: ty.span.start + str.len(n) })
+        NsyTyList(x)              => resolve_type(var r, x)
+        NsyTyArray(x, len)        => resolve_type(var r, x)
+        NsyTyTuple(ps)            => resolve_types(var r, ps)
+        NsyTyOpt(x)               => resolve_type(var r, x)
+        NsyTyGeneric(n, args)     =>
+            resolve_type_name(var r, n, NsySpan { start: ty.span.start, stop: ty.span.start + str.len(n) })
+            resolve_types(var r, args)
+        NsyTyFamily(h, args, cap) =>
+            resolve_types(var r, args)
+            resolve_expr(var r, cap)
+        NsyTyFn(ps, ret, eff)     =>
+            resolve_types(var r, ps)
+            resolve_type(var r, ret)
+        NsyTyWeak(x)              => resolve_type(var r, x)
+        NsyTyDyn(x)               => resolve_type(var r, x)
+        NsyTyPtr(x, c)            => resolve_type(var r, x)
+        NsyTyParen(x)             => resolve_type(var r, x)
+        NsyTyError                => ()
+
+// ── patterns ────────────────────────────────────────────────────────
+
+fn resolve_pats(var r: Rs, ps: [NsyPat])
+    for q in ps
+        resolve_pat(var r, q)
+
+// The fields a struct or an enum declares, found through the table.
+fn fields_of(r: Rs, owner: NsySymbol) -> [NsySymbol]
+    var out: [NsySymbol] = []
+    for s in r.tab.symbols
+        if s.kind == NsySymField and s.owner == owner.name and s.module == owner.module
+            list.push(out, s)
+    out
+
+fn resolve_field_names(var r: Rs, owner: NsySymbol, names: [Str], spans: [NsySpan])
+    if owner.kind != NsySymStruct
+        return
+    let declared = fields_of(r, owner)
+    for i in list.range(0, list.len(names))
+        var found = false
+        for f in declared
+            if f.name == names[i]
+                found = true
+                bind_at(var r, spans[i], names[i], f, false)
+        if not found and list.len(declared) > 0
+            add_fault(var r, NsyCkUnknownField, owner.name + "." + names[i], spans[i], 0, 0)
+
+fn resolve_pat(var r: Rs, pat: NsyPat)
+    match pat.kind
+        NsyPaWild                       => ()
+        NsyPaLit(l, neg)                => ()
+        NsyPaVar(n)                     => declare(var r, n, NsySymLocal, pat.span, None)
+        NsyPaEnum(n, args, parens)      =>
+            resolve_variant_name(var r, n, pat.span)
+            resolve_pats(var r, args)
+        NsyPaStruct(n, fs, rest)        =>
+            resolve_pat_struct(var r, pat, n, fs)
+        NsyPaRange(lo, ln, hi, hn, inc) => ()
+        NsyPaTuple(ps)                  => resolve_pats(var r, ps)
+        NsyPaList(ps)                   => resolve_pats(var r, ps)
+        NsyPaAs(q, n)                   =>
+            resolve_pat(var r, q)
+            declare(var r,
+                n,
+                NsySymLocal,
+                NsySpan { start: pat.span.stop - str.len(n), stop: pat.span.stop },
+                None)
+        NsyPaOr(ps)                     => resolve_or(var r, ps)
+        NsyPaCons(hs, rest)             =>
+            resolve_pats(var r, hs)
+            declare(var r,
+                rest,
+                NsySymLocal,
+                NsySpan { start: pat.span.stop - str.len(rest) - 1, stop: pat.span.stop },
+                None)
+        NsyPaError                      => ()
+
+// `a | b`: every alternative binds the same names, so only the first is
+// bound and the rest are resolved for the names they use.
+fn resolve_or(var r: Rs, ps: [NsyPat])
+    var first = true
+    for q in ps
+        if first
+            resolve_pat(var r, q)
+            first = false
+        else
+            let before = list.len(r.lnames)
+            resolve_pat(var r, q)
+            drop_locals(var r, before)
+
+// Forget the locals made since `before` without a report: a repeated
+// alternative's binders are the first one's.
+fn drop_locals(var r: Rs, before: Int)
+    r.lnames = list.slice(r.lnames, 0, before)
+    r.lsyms = list.slice(r.lsyms, 0, before)
+    r.lused = list.slice(r.lused, 0, before)
+
+fn resolve_variant_name(var r: Rs, name: Str, sp: NsySpan)
+    let parts = str.split(name, ".")
+    if list.len(parts) == 2
+        resolve_enum_variant(var r, parts[0], parts[1], sp)
+        return
+    let nsp = NsySpan { start: sp.start, stop: sp.start + str.len(name) }
+    match lookup(var r, name, nsp, false)
+        Some(s) => bind_at(var r, nsp, name, s, false)
+        None    => add_fault(var r, NsyCkUnknownName, name, nsp, 0, 0)
+
+// `Color.Red` in a pattern or an expression: the enum is looked up, then
+// the variant among its variants.
+fn resolve_enum_variant(var r: Rs, head: Str, variant: Str, sp: NsySpan)
+    let hsp = NsySpan { start: sp.start, stop: sp.start + str.len(head) }
+    let vsp = NsySpan { start: hsp.stop + 1, stop: hsp.stop + 1 + str.len(variant) }
+    match lookup(var r, head, hsp, false)
+        None    => add_fault(var r, NsyCkUnknownName, head, hsp, 0, 0)
+        Some(h) =>
+            bind_at(var r, hsp, head, h, false)
+            resolve_member_of(var r, h, variant, vsp)
+
+fn resolve_member_of(var r: Rs, h: NsySymbol, member: Str, vsp: NsySpan)
+    if h.kind == NsySymModule
+        resolve_in_path(var r, h.module, member, vsp)
+        return
+    if h.kind == NsySymEnum
+        for s in table_find(r.tab, member)
+            if s.kind == NsySymVariant and s.owner == h.name and s.module == h.module
+                bind_at(var r, vsp, member, s, false)
+                return
+        if h.module == "" or nsytoken.span_len(h.span) > 0
+            add_fault(var r, NsyCkUnknownVariant, h.name + "." + member, vsp, 0, 0)
+
+fn resolve_pat_struct(var r: Rs, pat: NsyPat, name: Str, fs: [NsyFieldPat])
+    let nsp = NsySpan { start: pat.span.start, stop: pat.span.start + str.len(name) }
+    let owner = lookup(var r, name, nsp, true)
+    match owner
+        Some(s) => bind_at(var r, nsp, name, s, false)
+        None    => add_fault(var r, NsyCkUnknownName, name, nsp, 0, 0)
+    var names: [Str] = []
+    var spans: [NsySpan] = []
+    for f in fs
+        list.push(names, f.name)
+        list.push(spans, NsySpan { start: f.span.start, stop: f.span.start + str.len(f.name) })
+    match owner
+        Some(s) => resolve_field_names(var r, s, names, spans)
+        None    => ()
+    for f in fs
+        match f.pat
+            Some(q) => resolve_pat(var r, q)
+            None    => declare(var r, f.name, NsySymLocal, f.span, None)
+
+// ── expressions ─────────────────────────────────────────────────────
+
+fn resolve_var_only(var r: Rs, name: Str, sp: NsySpan)
+    match resolve_var(var r, name, sp)
+        Some(s) => ()
+        None    => ()
+
+// The right side of `a |> f(b)`: a call with one more argument than it
+// writes, the value on the left.
+fn resolve_piped(var r: Rs, rt: NsyExpr)
+    match rt.kind
+        NsyExCall(c, args) => resolve_call(var r, c, args, 1)
+        _                  => resolve_expr(var r, rt)
+
+fn resolve_exprs(var r: Rs, es: [NsyExpr])
+    for x in es
+        resolve_expr(var r, x)
+
+fn resolve_opt_expr(var r: Rs, x: ?NsyExpr)
+    match x
+        Some(y) => resolve_expr(var r, y)
+        None    => ()
+
+fn resolve_cond(var r: Rs, c: NsyCondition)
+    match c
+        NsyCondExpr(x)         => resolve_expr(var r, x)
+        NsyCondBind(isv, p, s) =>
+            resolve_expr(var r, s)
+            resolve_pat(var r, p)
+
+fn resolve_var(var r: Rs, name: Str, sp: NsySpan) -> ?NsySymbol
+    match lookup(var r, name, sp, false)
+        Some(s) =>
+            bind_at(var r, sp, name, s, false)
+            Some(s)
+        None    =>
+            add_fault(var r, NsyCkUnknownName, name, sp, 0, 0)
+            None
+
+fn resolve_call(var r: Rs, callee: NsyExpr, args: [NsyCallArg], extra: Int)
+    match callee.kind
+        NsyExVar(n) =>
+            match resolve_var(var r, n, callee.span)
+                Some(s) => check_arity(var r, s, n, callee.span, list.len(args) + extra)
+                None    => ()
+        _           => resolve_expr(var r, callee)
+    for a in args
+        resolve_expr(var r, a.value)
+
+// A call to a function with known argument counts, by its bare name.
+fn check_arity(var r: Rs, s: NsySymbol, name: Str, sp: NsySpan, got: Int)
+    if s.kind == NsySymFn and s.max_args >= 0 and (got < s.min_args or got > s.max_args)
+        var wanted = s.max_args
+        if got < s.min_args
+            wanted = s.min_args
+        add_fault(var r, NsyCkArity, name, sp, wanted, got)
+
+// `m.name` where `m` is a module, `E.name` where `E` is an enum, and any
+// other receiver, whose members need its type and are left alone.
+fn resolve_field(var r: Rs, recv: NsyExpr, name: Str, whole: NsySpan)
+    let msp = NsySpan { start: whole.stop - str.len(name), stop: whole.stop }
+    match recv.kind
+        NsyExVar(n) =>
+            match resolve_var(var r, n, recv.span)
+                Some(h) => resolve_member_of(var r, h, name, msp)
+                None    => ()
+        _           =>
+            resolve_expr(var r, recv)
+            match module_path(r, recv)
+                Some(p) => resolve_in_path(var r, p, name, msp)
+                None    => ()
+
+fn resolve_in_path(var r: Rs, path: Str, name: Str, msp: NsySpan)
+    if knows_module(r, path + "." + name) or knows_prefix(r, path + "." + name)
+        return
+    if path == "bsp" or not knows_module(r, path)
+        return
+    match table_find_in(r.tab, path, name)
+        Some(s) => bind_at(var r, msp, name, s, false)
+        None    => add_fault(var r, NsyCkUnknownName, name, msp, 0, 0)
+
+fn resolve_struct_lit(var r: Rs, value: NsyExpr, name: Str, fs: [NsyFieldInit])
+    let nsp = NsySpan { start: value.span.start, stop: value.span.start + str.len(name) }
+    var owner: ?NsySymbol = None
+    let parts = str.split(name, ".")
+    if list.len(parts) > 1
+        resolve_qualified(var r, parts, name, nsp)
+    else
+        owner = lookup(var r, name, nsp, true)
+        match owner
+            Some(s) => bind_at(var r, nsp, name, s, false)
+            None    => add_fault(var r, NsyCkUnknownName, name, nsp, 0, 0)
+    var names: [Str] = []
+    var spans: [NsySpan] = []
+    for f in fs
+        list.push(names, f.name)
+        list.push(spans, NsySpan { start: f.span.start, stop: f.span.start + str.len(f.name) })
+    match owner
+        Some(s) => resolve_field_names(var r, s, names, spans)
+        None    => ()
+    for f in fs
+        resolve_expr(var r, f.value)
+
+fn resolve_lambda(var r: Rs, lam: NsyLambda)
+    push_scope(var r)
+    for p in lam.params
+        declare(var r, p, NsySymParam, lam.span, None)
+    match lam.body
+        NsyLbExpr(x)  => resolve_expr(var r, x)
+        NsyLbBlock(b) => resolve_stmts(var r, b)
+    pop_scope(var r)
+
+fn resolve_if(var r: Rs, n: NsyIf)
+    push_scope(var r)
+    resolve_cond(var r, n.cond)
+    resolve_stmts(var r, n.then_body)
+    pop_scope(var r)
+    for b in n.branches
+        push_scope(var r)
+        match b.cond
+            Some(c) => resolve_cond(var r, c)
+            None    => ()
+        resolve_stmts(var r, b.body)
+        pop_scope(var r)
+
+fn resolve_match(var r: Rs, n: NsyMatch)
+    resolve_expr(var r, n.subject)
+    for a in n.arms
+        push_scope(var r)
+        resolve_pat(var r, a.pat)
+        resolve_opt_expr(var r, a.guard)
+        match a.body
+            NsyAbExpr(x)  => resolve_expr(var r, x)
+            NsyAbBlock(b) => resolve_stmts(var r, b)
+            NsyAbStmt(s)  => resolve_stmt(var r, s)
+        pop_scope(var r)
+
+fn resolve_comp(var r: Rs, c: NsyListComp)
+    resolve_expr(var r, c.source)
+    push_scope(var r)
+    resolve_pat(var r, c.binder)
+    resolve_expr(var r, c.elem)
+    resolve_opt_expr(var r, c.filter)
+    pop_scope(var r)
+
+fn resolve_expr(var r: Rs, value: NsyExpr)
+    match value.kind
+        NsyExLit(l)                => ()
+        NsyExVar(n)                => resolve_var_only(var r, n, value.span)
+        NsyExCall(c, args)         => resolve_call(var r, c, args, 0)
+        NsyExField(rc, n)          => resolve_field(var r, rc, n, value.span)
+        NsyExSafeField(rc, n)      => resolve_expr(var r, rc)
+        NsyExIndex(rc, i)          =>
+            resolve_expr(var r, rc)
+            resolve_expr(var r, i)
+        NsyExSlice(rc, lo, hi, st) =>
+            resolve_expr(var r, rc)
+            resolve_opt_expr(var r, lo)
+            resolve_opt_expr(var r, hi)
+            resolve_opt_expr(var r, st)
+        NsyExBinop(op, l, rt)      =>
+            resolve_expr(var r, l)
+            resolve_expr(var r, rt)
+        NsyExUnop(op, x)           => resolve_expr(var r, x)
+        NsyExPipe(l, rt)           =>
+            resolve_expr(var r, l)
+            resolve_piped(var r, rt)
+        NsyExNullCoalesce(l, rt)   =>
+            resolve_expr(var r, l)
+            resolve_expr(var r, rt)
+        NsyExBang(x)               => resolve_expr(var r, x)
+        NsyExTuple(ps)             => resolve_exprs(var r, ps)
+        NsyExList(ps)              => resolve_exprs(var r, ps)
+        NsyExSplice(x)             => resolve_expr(var r, x)
+        NsyExStruct(n, fs)         => resolve_struct_lit(var r, value, n, fs)
+        NsyExLambda(lam)           => resolve_lambda(var r, lam)
+        NsyExTernary(t)            =>
+            resolve_expr(var r, t.cond)
+            resolve_expr(var r, t.then_value)
+            for a in t.elifs
+                resolve_expr(var r, a.cond)
+                resolve_expr(var r, a.value)
+            resolve_expr(var r, t.else_value)
+        NsyExIf(n)                 => resolve_if(var r, n)
+        NsyExMatch(n)              => resolve_match(var r, n)
+        NsyExAwait(x)              => resolve_expr(var r, x)
+        NsyExLoop(b)               =>
+            push_scope(var r)
+            resolve_stmts(var r, b)
+            pop_scope(var r)
+        NsyExCast(x, t)            =>
+            resolve_expr(var r, x)
+            resolve_type(var r, t)
+        NsyExInterp(parts, form)   =>
+            for q in parts
+                match q
+                    NsyIpLit(t, sp)       => ()
+                    NsyIpExpr(x, fmt, sp) => resolve_expr(var r, x)
+        NsyExListComp(c)           => resolve_comp(var r, c)
+        NsyExParen(x)              => resolve_expr(var r, x)
+        NsyExError                 => ()
+
+// ── statements ──────────────────────────────────────────────────────
+
+fn resolve_stmts(var r: Rs, body: [NsyStmt])
+    for s in body
+        resolve_stmt(var r, s)
+
+fn resolve_block(var r: Rs, body: [NsyStmt])
+    push_scope(var r)
+    resolve_stmts(var r, body)
+    pop_scope(var r)
+
+fn resolve_stmt(var r: Rs, stmt: NsyStmt)
+    match stmt.kind
+        NsyStLet(n, m, t, x)           =>
+            resolve_opt_type(var r, t)
+            resolve_expr(var r, x)
+            declare(var r, n, NsySymLocal, stmt.span, t)
+        NsyStVar(n, t, x)              =>
+            resolve_opt_type(var r, t)
+            resolve_expr(var r, x)
+            declare(var r, n, NsySymLocal, stmt.span, t)
+        NsyStLetTuple(isv, ps, x)      =>
+            resolve_expr(var r, x)
+            resolve_pats(var r, ps)
+        NsyStLetElse(isv, p, x, b, il) =>
+            resolve_expr(var r, x)
+            push_scope(var r)
+            resolve_stmts(var r, b)
+            pop_scope(var r)
+            resolve_pat(var r, p)
+        NsyStAssign(t, op, x)          =>
+            resolve_expr(var r, t)
+            resolve_expr(var r, x)
+        NsyStExpr(x)                   => resolve_expr(var r, x)
+        NsyStFor(b, t, src, bd)        =>
+            resolve_expr(var r, src)
+            push_scope(var r)
+            resolve_pat(var r, b)
+            resolve_opt_type(var r, t)
+            resolve_stmts(var r, bd)
+            pop_scope(var r)
+        NsyStWhile(c, bd)              =>
+            resolve_expr(var r, c)
+            resolve_block(var r, bd)
+        NsyStReturn(x)                 => resolve_opt_expr(var r, x)
+        NsyStBreak(x)                  => resolve_opt_expr(var r, x)
+        NsyStContinue                  => ()
+        NsyStDecl(d)                   => resolve_nested(var r, d)
+        NsyStPass                      => ()
+        NsyStSystem(bd)                => resolve_block(var r, bd)
+        NsyStWrapping(bd)              => resolve_block(var r, bd)
+        NsyStAsm(a)                    => resolve_asm(var r, a)
+        NsyStDischarge(eff, bd)        => resolve_block(var r, bd)
+        NsyStError                     => ()
+
+fn resolve_asm(var r: Rs, a: NsyAsmBlock)
+    for it in a.items
+        match it
+            NsyAsmIn(op)         => resolve_operand(var r, op)
+            NsyAsmOut(op)        => resolve_operand(var r, op)
+            NsyAsmClobber(t, sp) => ()
+
+fn resolve_operand(var r: Rs, op: NsyAsmOperand)
+    resolve_opt_expr(var r, op.value)
+    resolve_opt_type(var r, op.ty)
+
+// A declaration written inside a body: a nested `fn` is a local the rest
+// of the block can call.
+fn resolve_nested(var r: Rs, d: NsyDecl)
+    match d.kind
+        NsyDcFn(f) =>
+            let sp = ident_in(r, f.span, f.name, true)
+            let sym = fn_symbol(f, NsySymFn, "", "")
+            list.push(r.lnames, f.name)
+            list.push(r.lsyms, NsySymbol { name: sym.name, kind: sym.kind, module: sym.module, owner: sym.owner,
+                                           ty: sym.ty, effects: sym.effects, is_pub: sym.is_pub, span: sp,
+                                           min_args: sym.min_args, max_args: sym.max_args })
+            list.push(r.lused, true)
+            bind_at(var r, sp, f.name, r.lsyms[list.len(r.lsyms) - 1], true)
+            resolve_fn(var r, f, "")
+        _          => resolve_decl(var r, d)
+
+// ── declarations ────────────────────────────────────────────────────
+
+fn declare_tparams(var r: Rs, ts: [NsyTypeParam])
+    for t in ts
+        declare(var r, t.name, NsySymTypeParam, t.span, None)
+    for t in ts
+        for b in t.bounds
+            resolve_type_name(var r, b.name, NsySpan { start: b.span.start, stop: b.span.start + str.len(b.name) })
+
+fn declare_params(var r: Rs, ps: [NsyParam])
+    for q in ps
+        resolve_opt_type(var r, q.ty)
+        resolve_opt_expr(var r, q.default)
+        declare(var r, q.name, NsySymParam, q.span, q.ty)
+
+// The symbol a declaration's own name is, found in the file's table, so
+// that the definition binds to the same symbol every use does.
+fn own_def(r: Rs, name: Str, kind: NsySymKind, owner: Str, near: NsySpan) -> NsySymbol
+    for s in table_find(r.tab, name)
+        if s.module == "" and s.kind == kind and s.owner == owner and s.span.start == near.start
+            return s
+    symbol(name, kind, "")
+
+fn bind_def(var r: Rs, name: Str, kind: NsySymKind, owner: Str, whole: NsySpan)
+    let sp = ident_in(r, whole, name, true)
+    bind_at(var r, sp, name, own_def(r, name, kind, owner, whole), true)
+
+fn resolve_fn(var r: Rs, f: NsyFn, owner: Str)
+    push_scope(var r)
+    declare_tparams(var r, f.tparams)
+    declare_params(var r, f.params)
+    resolve_opt_type(var r, f.ret)
+    resolve_stmts(var r, f.body)
+    pop_scope(var r)
+
+fn resolve_variants(var r: Rs, vs: [NsyVariant], owner: Str)
+    for v in vs
+        let sp = ident_in(r, v.span, v.name, false)
+        bind_at(var r, sp, v.name, own_def(r, v.name, NsySymVariant, owner, v.span), true)
+        for f in v.fields
+            resolve_type(var r, f.ty)
+
+fn resolve_trait(var r: Rs, t: NsyTrait)
+    bind_def(var r, t.name, NsySymTrait, "", t.span)
+    push_scope(var r)
+    declare_tparams(var r, t.tparams)
+    for a in t.assoc_types
+        resolve_opt_type(var r, a.default)
+    for m in t.members
+        match m
+            NsyTmSig(g)     =>
+                push_scope(var r)
+                declare_tparams(var r, g.tparams)
+                declare_params(var r, g.params)
+                resolve_opt_type(var r, g.ret)
+                pop_scope(var r)
+            NsyTmDefault(f) => resolve_fn(var r, f, t.name)
+    pop_scope(var r)
+
+fn resolve_impl(var r: Rs, im: NsyImpl)
+    if im.trait_name != ""
+        resolve_type_name(var r, im.trait_name, NsySpan { start: ident_in(r, im.span, im.trait_name, false).start,
+            stop: ident_in(r, im.span, im.trait_name, false).stop })
+    let key = nsyast.impl_target_key(im.target)
+    push_scope(var r)
+    declare_target_tparams(var r, key)
+    resolve_types(var r, im.trait_args)
+    resolve_type(var r, im.target)
+    for a in im.assoc_types
+        resolve_type(var r, a.ty)
+    for f in im.fns
+        bind_def(var r, f.name, NsySymMethod, key, f.span)
+        resolve_fn(var r, f, key)
+    pop_scope(var r)
+
+// An impl for a generic type has that type's parameters in scope, under
+// the names its declaration gave them: `impl Deserialize for Box` can
+// write `Box<T>` when `struct Box<T>` declared `T`.
+fn declare_target_tparams(var r: Rs, key: Str)
+    for d in r.tree.decls
+        match d.kind
+            NsyDcStruct(s) =>
+                if s.name == key
+                    declare_names(var r, s.tparams, s.span)
+            NsyDcEnum(en)  =>
+                if en.name == key
+                    declare_names(var r, en.tparams, en.span)
+            _              => ()
+
+fn declare_names(var r: Rs, ts: [NsyTypeParam], whole: NsySpan)
+    for t in ts
+        list.push(r.lnames, t.name)
+        list.push(r.lsyms, typed(t.name, NsySymTypeParam, "", "", None, false, no_span()))
+        list.push(r.lused, true)
+
+fn resolve_decl(var r: Rs, d: NsyDecl)
+    match d.kind
+        NsyDcFn(f)             =>
+            bind_def(var r, f.name, NsySymFn, "", d.span)
+            resolve_fn(var r, f, "")
+        NsyDcStruct(s)         =>
+            bind_def(var r, s.name, NsySymStruct, "", d.span)
+            push_scope(var r)
+            declare_tparams(var r, s.tparams)
+            for f in s.fields
+                resolve_type(var r, f.ty)
+                resolve_opt_expr(var r, f.default)
+            pop_scope(var r)
+        NsyDcEnum(en)          =>
+            bind_def(var r, en.name, NsySymEnum, "", d.span)
+            push_scope(var r)
+            declare_tparams(var r, en.tparams)
+            resolve_variants(var r, en.variants, en.name)
+            pop_scope(var r)
+        NsyDcErrorKind(ek)     =>
+            bind_def(var r, ek.name, NsySymEnum, "", d.span)
+            resolve_variants_of_error(var r, ek)
+        NsyDcStateMachine(m)   => resolve_machine(var r, m, d.span)
+        NsyDcRegister(rg)      => bind_def(var r, rg.name, NsySymDevice, "", d.span)
+        NsyDcPeripheral(p)     => bind_def(var r, p.name, NsySymDevice, "", d.span)
+        NsyDcPeripheralType(p) => bind_def(var r, p.name, NsySymDevice, "", d.span)
+        NsyDcMemoryMap(m)      => bind_def(var r, m.name, NsySymDevice, "", d.span)
+        NsyDcVectorTable(vt)   => ()
+        NsyDcBsp(b)            => bind_def(var r, b.name, NsySymDevice, "", d.span)
+        NsyDcTrait(t)          => resolve_trait(var r, t)
+        NsyDcImpl(im)          => resolve_impl(var r, im)
+        NsyDcUse(u)            => ()
+        NsyDcPrompt(p)         => bind_def(var r, p.name, NsySymFn, "", d.span)
+        NsyDcAlias(a)          =>
+            bind_def(var r, a.name, NsySymAlias, "", d.span)
+            push_scope(var r)
+            declare_tparams(var r, a.tparams)
+            resolve_type(var r, a.ty)
+            pop_scope(var r)
+        NsyDcFrame(f)          => bind_def(var r, f.name, NsySymDevice, "", d.span)
+        NsyDcConst(c)          =>
+            bind_def(var r, c.name, NsySymConst, "", d.span)
+            resolve_opt_type(var r, c.ty)
+            resolve_expr(var r, c.value)
+        NsyDcStatic(s)         => bind_def(var r, s.name, NsySymStatic, "", d.span)
+        NsyDcWhen(c)           => resolve_expr(var r, c)
+        NsyDcStmt(s)           => resolve_top_stmt(var r, s)
+        NsyDcError             => ()
+
+fn resolve_variants_of_error(var r: Rs, ek: NsyErrorKind)
+    for v in ek.variants
+        let sp = ident_in(r, v.span, v.name, false)
+        bind_at(var r, sp, v.name, own_def(r, v.name, NsySymVariant, ek.name, v.span), true)
+        for f in v.fields
+            resolve_type(var r, f.ty)
+
+fn resolve_machine(var r: Rs, m: NsyStateMachine, whole: NsySpan)
+    bind_def(var r, m.name, NsySymStruct, "", whole)
+    resolve_variants(var r, m.states, m.name)
+    resolve_variants(var r, m.events, m.name)
+    for t in m.transitions
+        push_scope(var r)
+        resolve_pat(var r, t.state_pat)
+        resolve_pat(var r, t.event_pat)
+        resolve_opt_expr(var r, t.guard)
+        resolve_expr(var r, t.target)
+        pop_scope(var r)
+
+// A `let` or `var` at file level is a module variable: the file's table
+// already holds it, so only the parts under it are resolved and the
+// definition is bound to that symbol.
+fn resolve_top_stmt(var r: Rs, s: NsyStmt)
+    match s.kind
+        NsyStLet(n, m, t, x) =>
+            resolve_opt_type(var r, t)
+            resolve_expr(var r, x)
+            bind_top_def(var r, n, NsySymConst, s.span)
+        NsyStVar(n, t, x)    =>
+            resolve_opt_type(var r, t)
+            resolve_expr(var r, x)
+            bind_top_def(var r, n, NsySymVar, s.span)
+        _                    => resolve_stmt(var r, s)
+
+fn bind_top_def(var r: Rs, name: Str, kind: NsySymKind, whole: NsySpan)
+    if name != "_"
+        let sp = ident_in(r, whole, name, false)
+        bind_at(var r, sp, name, own_def(r, name, kind, "", whole), true)
+
+// ── uses ────────────────────────────────────────────────────────────
+
+fn last_of(path: [Str]) -> Str
+    path[list.len(path) - 1]
+
+fn add_import(var r: Rs, name: Str, sym: NsySymbol)
+    list.push(r.imp_names, name)
+    list.push(r.imp_syms, sym)
+
+// Every `use` in the file, applied before anything is resolved: a use
+// anywhere in a file is in scope everywhere in it.
+fn module_key(path: [Str]) -> Str
+    var parts = path[:]
+    if list.len(parts) > 1 and parts[0] == "std"
+        parts = list.slice(parts, 1, list.len(parts))
+    list.join(parts, ".")
+
+fn apply_use(var r: Rs, u: NsyUse)
+    let key = module_key(u.path)
+    let path_sp = ident_in(r, u.span, last_of(u.path), false)
+    if not knows_module(r, key)
+        add_fault(var r, NsyCkUnknownModule, key, u.span, 0, 0)
+        return
+    match u.names
+        Some(ns) =>
+            for n in ns
+                apply_use_name(var r, key, n)
+        None     =>
+            if u.glob
+                for s in r.tab.symbols
+                    if s.module == key and s.owner == ""
+                        add_import(var r, s.name, s)
+            else
+                var local_name = last_of(u.path)
+                match u.bind_as
+                    Some(a) =>
+                        local_name = a
+                    None    => ()
+                let ms = module_symbol(key)
+                add_import(var r, local_name, ms)
+                bind_at(var r, path_sp, key, ms, false)
+
+fn apply_use_name(var r: Rs, mname: Str, n: NsyUseName)
+    var found = false
+    for s in table_find(r.tab, n.name)
+        if s.module == mname and s.owner == ""
+            found = true
+            var local_name = n.name
+            match n.rename
+                Some(a) =>
+                    local_name = a
+                None    => ()
+            add_import(var r, local_name, s)
+            bind_at(var r, ident_in(r, n.span, n.name, false), n.name, s, false)
+    if not found
+        add_fault(var r, NsyCkUnknownName, n.name, n.span, 0, 0)
+
+// ── the file-level checks ───────────────────────────────────────────
+
+fn is_decl_symbol(s: NsySymbol) -> Bool
+    if s.owner != "" or s.module != ""
+        return false
+    match s.kind
+        NsySymFn     => true
+        NsySymStruct => true
+        NsySymEnum   => true
+        NsySymTrait  => true
+        NsySymAlias  => true
+        NsySymConst  => true
+        NsySymStatic => true
+        _            => false
+
+fn check_declarations(var r: Rs, own: NsySigTable)
+    var seen: [Str] = []
+    for s in own.symbols
+        if is_decl_symbol(s)
+            let sp = ident_in(r, s.span, s.name, true)
+            if list.contains(seen, s.name)
+                add_fault(var r, NsyCkDuplicate, s.name, sp, 0, 0)
+            else
+                list.push(seen, s.name)
+            if is_prelude(s.name)
+                add_fault(var r, NsyCkShadowsPrelude, s.name, sp, 0, 0)
+
+// The distinct module names in a table.
+fn modules_of(t: NsySigTable) -> [Str]
+    var out: [Str] = []
+    for s in t.symbols
+        if s.module != "" and not list.contains(out, s.module)
+            list.push(out, s.module)
+    out
+
+fn sort_bindings(bs: [NsyBinding]) -> [NsyBinding]
+    var keys: [Str] = []
+    for b in bs
+        list.push(keys, str.pad_left(str.from_int(b.span.start), 12, "0"))
+    var out: [NsyBinding] = []
+    for i in order_of(keys)
+        list.push(out, bs[i])
+    out
+
+// Resolve every name in a file against a table.
+//
+// A name is looked up in its block's locals, then the file's own
+// declarations, then what its `use` lines brought in, then the prelude,
+// then the modules the table has. A name that is none of those is
+// `NsyCkUnknownName`; the walk goes on, so one mistake does not hide the
+// next.
+//
+// ```novo
+// use nsytoken
+// use nsyparse
+// use nsycheck
+//
+// fn main() [io]
+//     let s = nsytoken.source("fn main()\n    pass\n")
+//     let r = nsyparse.parse(s)
+//     let res = nsycheck.resolve(s, r.tree, nsycheck.empty_table())
+//     println("${list.len(res.bindings)}")
+// ```
+pub fn resolve(src: NsySource, tree: NsyTree, table: NsySigTable) -> NsyResolution
+    let own = table_of_tree(src, tree, "")
+    let tab = table_merge(table, own)
+    var r = Rs { src: src, toks: nsytoken.without_trivia(nsylex.lex(src)), tab: tab,
+                 modules: modules_of(tab), imp_names: [], imp_syms: [], lnames: [], lsyms: [],
+                 lused: [], marks: [], gens: generated_prefixes(tree), tree: tree, bindings: [], faults: [] }
+    for d in tree.decls
+        match d.kind
+            NsyDcUse(u) => apply_use(var r, u)
+            _           => ()
+    check_declarations(var r, own)
+    for d in tree.decls
+        resolve_decl(var r, d)
+    NsyResolution { bindings: sort_bindings(r.bindings), faults: r.faults, scope: tab }
+
+// ── queries over a resolution ───────────────────────────────────────
+
+// The binding whose span contains `offset`, or `None`.
+//
+// ```novo
+// use nsytoken
+// use nsyparse
+// use nsycheck
+//
+// fn main() [io]
+//     let s = nsytoken.source("fn f(a: Int) -> Int\n    a\n")
+//     let res = nsycheck.resolve(s, nsyparse.parse(s).tree, nsycheck.empty_table())
+//     match nsycheck.binding_at(res, 23)
+//         Some(b) => println(b.name)
+//         None    => println("none")
+// ```
+pub fn binding_at(res: NsyResolution, offset: Int) -> ?NsyBinding
+    var lo = 0
+    var hi = list.len(res.bindings)
+    while lo < hi
+        let mid = (lo + hi) / 2
+        if res.bindings[mid].span.start <= offset
+            lo = mid + 1
+        else
+            hi = mid
+    var i = lo - 1
+    while i >= 0 and i >= lo - 3
+        if nsytoken.span_holds(res.bindings[i].span, offset)
+            return Some(res.bindings[i])
+        i = i - 1
+    None
+
+fn same_declaration(a: NsySymbol, b: NsySymbol) -> Bool
+    if nsytoken.span_len(a.span) > 0 or nsytoken.span_len(b.span) > 0
+        return a.span.start == b.span.start and a.span.stop == b.span.stop and a.module == b.module
+    a.name == b.name and a.module == b.module and a.kind == b.kind and a.owner == b.owner
+
+// Every occurrence bound to the same declaration as the one at `offset`,
+// the declaration included, in source order: what find-references answers
+// and what a rename edits.
+//
+// The DECLARATION is matched, not the name: two different `x`es in two
+// functions are two answers, and a consumer that matched on the name would
+// rename both.
+pub fn references_at(res: NsyResolution, offset: Int) -> [NsyBinding]
+    var out: [NsyBinding] = []
+    match binding_at(res, offset)
+        None    => out
+        Some(b) =>
+            for x in res.bindings
+                if same_declaration(x.symbol, b.symbol)
+                    list.push(out, x)
+            out
+
+// A one-line message for a fault, in the compiler's wording where the two
+// raise the same one.
+//
+// ```novo
+// use nsytoken
+// use nsyparse
+// use nsycheck
+//
+// fn main() [io]
+//     let s = nsytoken.source("fn main()\n    nosuch()\n")
+//     let res = nsycheck.resolve(s, nsyparse.parse(s).tree, nsycheck.empty_table())
+//     println(nsycheck.fault_message(res.faults[0]))
+// ```
+pub fn fault_message(fault: NsyCheckFault) -> Str
+    match fault.kind
+        NsyCkUnknownName    => "undefined name: `" + fault.name + "`"
+        NsyCkUnknownModule  => "no module named `" + fault.name + "`"
+        NsyCkUnknownField   => member_message("struct", "field", fault.name)
+        NsyCkUnknownVariant => member_message("enum", "variant", fault.name)
+        NsyCkDuplicate      => "`" + fault.name + "` is already defined"
+        NsyCkAmbiguous      => "`" + fault.name + "` is brought in by more than one `use`"
+        NsyCkArity          => "'" + fault.name + "' expects " + str.from_int(fault.wanted) + " argument(s) but got " + str.from_int(fault.got)
+        NsyCkShadowsPrelude => "`" + fault.name + "` shadows a name the prelude defines"
+        NsyCkUnused         => "`" + fault.name + "` is never used"
+
+// `Owner.member` as the compiler words it: "struct 'P' has no field 'y'".
+fn member_message(what: Str, member: Str, qualified: Str) -> Str
+    let parts = str.split(qualified, ".")
+    what + " '" + parts[0] + "' has no " + member + " '" + parts[list.len(parts) - 1] + "'"

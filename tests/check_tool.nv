@@ -1,0 +1,73 @@
+// check_tool.nv — resolve every file named in a list against the
+// compiler's standard library table, and say which names did not resolve.
+//
+//   novo run tests/check_tool.nv -- STDLIB_ROWS PRELUDE_ROWS LIST
+//
+// STDLIB_ROWS is the output of `novo parse --types=stdlib`, PRELUDE_ROWS
+// of `novo parse --types=prelude`.  Prints one
+// `FAULT <path> <line>:<col> <message>` for each resolution fault other
+// than an unused binding or a shadowed prelude name, and a line of totals.
+
+use std.str
+use std.list
+use std.fs
+use std.env
+use nsytoken
+use nsyparse
+use nsycheck
+
+fn kind_of(word: Str) -> NsySymKind
+    match word
+        "struct" => NsySymStruct
+        "enum"   => NsySymEnum
+        "trait"  => NsySymTrait
+        _        => NsySymFn
+
+// The standard library's rows, `<table> <module> <fn> <ret>|<param>...`,
+// and the prelude's, `fn <name>`, `struct <Name>` and
+// `gated <file> <kind> <name>`.  Every gated name is taken as visible: a
+// superset, so the differential can miss an unknown name but never invents one.
+fn table_of_rows(text: Str, prelude: Str) -> NsySigTable
+    var syms: [NsySymbol] = []
+    for line in str.split(text, "\n")
+        let cols = str.split(line, " ")
+        if list.len(cols) >= 4 and cols[0] != "StdlibSigs"
+            list.push(syms, nsycheck.symbol(cols[2], NsySymFn, cols[1]))
+    for line in str.split(prelude, "\n")
+        let cols = str.split(line, " ")
+        if list.len(cols) >= 2 and (cols[0] == "fn" or cols[0] == "struct" or cols[0] == "enum" or cols[0] == "trait")
+            list.push(syms, nsycheck.symbol(cols[1], kind_of(cols[0]), "prelude"))
+        if list.len(cols) >= 4 and cols[0] == "gated" and cols[2] != "impl" and cols[2] != "method"
+            list.push(syms, nsycheck.symbol(cols[3], kind_of(cols[2]), "prelude"))
+    nsycheck.table_from(syms, [])
+
+fn main() [io, fs]
+    let args = env.args()
+    let table = table_of_rows(fs.read(args[1]) ?? "", fs.read(args[2]) ?? "")
+    let names = str.split(fs.read(args[3]) ?? "", "\n")
+    var files = 0
+    var faults = 0
+    var skipped = 0
+    for name in names
+        if name != ""
+            let src = nsytoken.source(fs.read(name) ?? "")
+            let res = nsycheck.resolve(src, nsyparse.parse(src).tree, table)
+            if has_unknown_module(res)
+                skipped = skipped + 1
+            else
+                files = files + 1
+                report(name, src, res, var faults)
+    println("files ${files} skipped ${skipped} faults ${faults}")
+
+fn has_unknown_module(res: NsyResolution) -> Bool
+    for f in res.faults
+        if f.kind == NsyCkUnknownModule
+            return true
+    false
+
+fn report(name: Str, src: NsySource, res: NsyResolution, var faults: Int) [io]
+    for f in res.faults
+        if f.kind != NsyCkUnused and f.kind != NsyCkShadowsPrelude
+            let lc = nsytoken.line_col(src, f.span.start)
+            println("FAULT ${name} ${lc.line}:${lc.col} ${nsycheck.fault_message(f)}")
+            faults = faults + 1

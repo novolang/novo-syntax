@@ -1,0 +1,429 @@
+// nsycheck_tests.nv — what names refer to.
+//
+// The table is an argument, so most of these build a table by hand from
+// source, the way a caller does, and resolve a file against it. The
+// fixtures of the parser suite are resolved too, whole: every production of
+// the grammar passes through the resolver once, and the assertions there are
+// the invariants any answer has (bindings in source order, every span inside
+// the file).
+//
+//   novo test tests/nsycheck_tests.nv
+
+use std.str
+use std.list
+use std.fs
+use std.test
+use nsytoken
+use nsyast
+use nsyparse
+use nsycheck
+
+fn read_fixture(name: Str) -> Str
+    fs.read("tests/fixtures/" + name + ".src") ?? ""
+
+fn resolve_with(text: Str, table: NsySigTable) -> NsyResolution
+    let src = nsytoken.source(text)
+    nsycheck.resolve(src, nsyparse.parse(src).tree, table)
+
+fn resolved(text: Str) -> NsyResolution
+    resolve_with(text, nsycheck.empty_table())
+
+fn table_of(text: Str, module: Str) -> NsySigTable
+    let src = nsytoken.source(text)
+    nsycheck.table_of_tree(src, nsyparse.parse(src).tree, module)
+
+fn at(text: Str, needle: Str) -> Int
+    str.index(text, needle) ?? 0 - 1
+
+fn count_kind(res: NsyResolution, kind: NsyCheckKind) -> Int
+    var n = 0
+    for f in res.faults
+        if f.kind == kind
+            n = n + 1
+    n
+
+// A small standard library: the modules `str` and `list`, with a few
+// functions that have a known number of arguments.
+fn std_table() -> NsySigTable
+    var trim = nsycheck.symbol("trim", NsySymFn, "str")
+    trim = NsySymbol { name: "trim", kind: NsySymFn, module: "str", owner: "", ty: None,
+                       effects: NsyEffects { labels: [], written: false, span: NsySpan { start: 0, stop: 0 } },
+                       is_pub: true, span: NsySpan { start: 0, stop: 0 }, min_args: 1, max_args: 1 }
+    nsycheck.table_from([trim, nsycheck.symbol("len", NsySymFn, "str"), nsycheck.symbol("len", NsySymFn, "list"),
+                         nsycheck.symbol("push", NsySymFn, "list"), nsycheck.symbol("now", NsySymFn, "core.time"),
+                         nsycheck.symbol("spawn", NsySymFn, "core.rt"), nsycheck.symbol("init", NsySymFn, "bsp")],
+                         [])
+
+// ── the table is an argument ────────────────────────────────────────
+
+@test
+fn test_an_empty_table_still_resolves_everything_local() [io]
+    let res = resolved("fn add(a: Int, b: Int) -> Int\n    a + b\n")
+    test.assert(list.len(res.bindings) >= 5)
+    test.assert_eq(list.len(res.faults), 0)
+
+@test
+fn test_a_files_declarations_become_a_table() [io]
+    let t = table_of("pub fn f()\n    pass\n\nstruct S\n    x: Int\n", "m")
+    test.assert_eq(list.len(nsycheck.table_find(t, "f")), 1)
+    test.assert_eq(list.len(nsycheck.table_find(t, "S")), 1)
+    test.case("the field is in it too, owned by its struct, and is not a module member")
+    test.assert_eq(list.len(nsycheck.table_find(t, "x")), 1)
+    test.assert_eq(nsycheck.table_find(t, "x")[0].owner, "S")
+    test.assert(nsycheck.table_find(t, "x")[0].kind == NsySymField)
+    match nsycheck.table_find_in(t, "m", "x")
+        Some(s) => test.fail("a field was found as a module member")
+        None    => test.assert(true)
+    match nsycheck.table_find_in(t, "m", "f")
+        Some(s) =>
+            test.assert(s.is_pub)
+            test.assert_eq(s.max_args, 0)
+        None    => test.fail("the function was not in the table")
+
+@test
+fn test_every_declaration_kind_has_a_symbol() [io]
+    let text = "enum E\n    A\n    B(n: Int)\n\nerror_kind K\n    Bad(code: Int) code: \"E1\"\n\nstate_machine M\n    states\n        Idle\n    events\n        Go\n    transitions\n        Idle + Go => Idle\n\nregister R at 0x40 : u32\n    f : 1\n\nperipheral P at 0x50\n    register Q at 0x0 : u32\n        g : 1\n\ntrait T\n    type Out\n    fn one(self) -> Int\n    fn two(self) -> Int\n        1\n\nstruct S\n    x: Int\n\nimpl T for S\n    type Out = Int\n    fn one(self) -> Int\n        1\n\nalias Al = Int\nconst C = 1\nstatic ST: [u8; 8]\nframe Fr = Header ++ Body\nprompt Pr(a: Int) = \"p\"\nlet top = 1\nvar counter = 2\n"
+    let t = table_of(text, "m")
+    for name in ["E",
+    "A",
+    "B",
+    "K",
+    "Bad",
+    "M",
+    "MState",
+    "MEvent",
+    "Idle",
+    "Go",
+    "R",
+    "P",
+    "Q",
+    "T",
+    "Out",
+    "one",
+    "two",
+    "S",
+    "Al",
+    "C",
+    "ST",
+    "Fr",
+    "Pr",
+    "top",
+    "counter"]
+        test.case(name)
+        test.assert(list.len(nsycheck.table_find(t, name)) >= 1)
+    test.case("the impl is filed under its target")
+    test.assert_eq(list.len(nsycheck.table_impls(t, "T", "S")), 1)
+    test.assert_eq(list.len(nsycheck.table_impls(t, "T", "Other")), 0)
+    test.assert_eq(list.len(nsycheck.table_impls(t, "", "S")), 1)
+    test.assert_eq(list.len(nsycheck.table_impls(t, "", "")), 1)
+    test.assert_eq(list.len(nsycheck.table_impls(t, "U", "")), 0)
+    test.case("a module variable is a var, and a module let is a const")
+    test.assert(nsycheck.table_find(t, "counter")[0].kind == NsySymVar)
+    test.assert(nsycheck.table_find(t, "top")[0].kind == NsySymConst)
+
+@test
+fn test_a_merge_keeps_both_and_decides_nothing() [io]
+    let ta = table_of("fn go()\n    pass\n", "one")
+    let tb = table_of("fn go()\n    pass\n", "two")
+    let merged = nsycheck.table_merge(ta, tb)
+    test.assert_eq(list.len(nsycheck.table_find(merged, "go")), 2)
+    test.assert_eq(list.len(merged.sorted), 2)
+
+@test
+fn test_an_external_symbol_has_an_empty_span() [io]
+    let sym = nsycheck.symbol("trim", NsySymFn, "str")
+    let t = nsycheck.table_add(nsycheck.empty_table(), sym)
+    match nsycheck.table_find_in(t, "str", "trim")
+        Some(s) =>
+            test.assert_eq(nsytoken.span_len(s.span), 0)
+            test.assert_eq(s.min_args, -1)
+        None    => test.fail("the symbol added was not found")
+
+@test
+fn test_table_add_keeps_the_index_in_name_order() [io]
+    var t = nsycheck.empty_table()
+    for n in ["pear", "apple", "zebra", "apple", "mango"]
+        t = nsycheck.table_add(t, nsycheck.symbol(n, NsySymFn, "m"))
+    var last = ""
+    for i in t.sorted
+        test.assert(t.symbols[i].name >= last)
+        last = t.symbols[i].name
+    test.assert_eq(list.len(nsycheck.table_find(t, "apple")), 2)
+    test.assert_eq(list.len(nsycheck.table_find(t, "banana")), 0)
+    test.assert_eq(list.len(nsycheck.table_find(t, "zzz")), 0)
+
+@test
+fn test_a_symbol_can_carry_the_effects_of_the_registry() [io]
+    let s = nsycheck.symbol_with_effects("now", "time", [NsyEffTime])
+    test.assert_eq(list.len(s.effects.labels), 1)
+    test.assert(s.effects.written)
+
+// ── resolution ──────────────────────────────────────────────────────
+
+@test
+fn test_an_unknown_name_is_a_fault_and_not_a_stop() [io]
+    let res = resolved("fn f()\n    nosuchthing()\n    alsonot()\n")
+    test.assert_eq(list.len(res.faults), 2)
+    test.assert(res.faults[0].kind == NsyCkUnknownName)
+    test.assert_eq(res.faults[0].name, "nosuchthing")
+
+@test
+fn test_the_prelude_names_are_known_without_a_table() [io]
+    test.assert(list.contains(nsycheck.prelude_names(), "println"))
+    let res = resolved("fn f() [io]\n    println(\"x\")\n    let a: Int = 1\n    let b = Some(a)\n    let c: Option = b\n    let d: Result = Ok(1)\n    let e = Err(2)\n    let g = string_of_int(a)\n")
+    test.assert_eq(count_kind(res, NsyCkUnknownName), 0)
+
+@test
+fn test_a_table_can_supply_prelude_symbols() [io]
+    let t = nsycheck.table_from([nsycheck.symbol("custom_builtin", NsySymFn, "prelude")], [])
+    test.assert_eq(count_kind(resolve_with("fn f()\n    custom_builtin()\n", t), NsyCkUnknownName), 0)
+    test.assert_eq(count_kind(resolved("fn f()\n    custom_builtin()\n"), NsyCkUnknownName), 1)
+
+@test
+fn test_locals_shadow_and_scopes_end() [io]
+    test.case("a later let sees the earlier one, and its own value is resolved first")
+    let ok = resolved("fn f(a: Int) -> Int\n    let x = a\n    let x = x + 1\n    x\n")
+    test.assert_eq(count_kind(ok, NsyCkUnknownName), 0)
+    test.case("a name made inside a block is not visible after it")
+    let out = resolved("fn f()\n    if true\n        let inner = 1\n        let _ = inner\n    let _ = inner\n")
+    test.assert_eq(count_kind(out, NsyCkUnknownName), 1)
+    test.case("a parameter is visible in the body, and a lambda's in its body only")
+    let lam = resolved("fn f(a: Int)\n    let g = (x, y) => x + y + a\n    let _ = g\n    let _ = x\n")
+    test.assert_eq(count_kind(lam, NsyCkUnknownName), 1)
+    test.case("a block lambda")
+    let blk = resolved("fn f()\n    let g = x =>\n        let t = x\n        t\n    let _ = g\n")
+    test.assert_eq(count_kind(blk, NsyCkUnknownName), 0)
+
+@test
+fn test_patterns_bind() [io]
+    let text = "enum Color\n    Red\n    Blue\n    Mixed(r: Int, g: Int)\n\nstruct P\n    x: Int\n    y: Int\n\nfn f(c: Color, p: P, o: ?Int, xs: [Int]) -> Int\n    let (a, b) = (1, 2)\n    let Some(v) = o else return 0\n    let n = match c\n        Red => a\n        Mixed(r, g) => r + g\n        Color.Blue => b\n    if let Some(w) = o\n        let _ = w\n    elif let Some(z) = o\n        let _ = z\n    match p\n        P { x, y } => x + y\n        P { x: px, .. } => px\n    match xs\n        [h, ...rest] => h + v\n        _ => n\n    for item in xs\n        let _ = item\n    let all = [q * 2 for q in xs if q > 0]\n    let alt = match o\n        Some(k) | Some(k) => k\n        None => 0\n    let ranged = match n\n        1..5 => 1\n        _ as whole => whole\n    n\n"
+    let res = resolved(text)
+    test.assert_eq(count_kind(res, NsyCkUnknownName), 0)
+    test.assert_eq(count_kind(res, NsyCkUnknownField), 0)
+
+@test
+fn test_a_pattern_naming_something_unknown_is_a_fault() [io]
+    let res = resolved("fn f(o: ?Int)\n    match o\n        Nope(x) => x\n        _ => 0\n    match o\n        Gone { a } => a\n        _ => 0\n")
+    test.assert_eq(count_kind(res, NsyCkUnknownName), 2)
+
+@test
+fn test_struct_literal_and_pattern_fields_are_checked() [io]
+    let text = "struct P\n    x: Int\n\nfn f()\n    let p = P { x: 1, y: 2 }\n    match p\n        P { z } => z\n    let q = Missing { a: 1 }\n"
+    let res = resolved(text)
+    test.assert_eq(count_kind(res, NsyCkUnknownField), 2)
+    test.assert_eq(count_kind(res, NsyCkUnknownName), 1)
+    test.assert_eq(nsycheck.fault_message(res.faults[0]), "struct 'P' has no field 'y'")
+
+@test
+fn test_an_enum_variant_is_a_name_of_the_enum() [io]
+    let res = resolved("enum C\n    Red\n    Blue\n\nfn f()\n    let a = C.Red\n    let b = C.Green\n    let c = Blue\n    let d = Nope.Red\n    match a\n        C.Green => 1\n        C.Red => 2\n        _ => 3\n")
+    test.assert_eq(count_kind(res, NsyCkUnknownVariant), 2)
+    test.assert_eq(count_kind(res, NsyCkUnknownName), 1)
+    test.assert_eq(nsycheck.fault_message(res.faults[0]), "enum 'C' has no variant 'Green'")
+
+@test
+fn test_a_call_with_the_wrong_number_of_arguments() [io]
+    let text = "fn two(a: Int, b: Int) -> Int\n    a + b\n\nfn opt(a: Int, b: Int = 1) -> Int\n    a + b\n\nfn f()\n    let _ = two(1)\n    let _ = two(1, 2, 3)\n    let _ = two(1, 2)\n    let _ = opt(1)\n    let _ = opt()\n    let _ = 5 |> two(1)\n    let _ = 5 |> two()\n    let _ = 5 |> two\n"
+    let res = resolved(text)
+    test.assert_eq(count_kind(res, NsyCkArity), 4)
+    test.assert_eq(res.faults[0].wanted, 2)
+    test.assert_eq(res.faults[0].got, 1)
+    test.assert_eq(nsycheck.fault_message(res.faults[0]), "'two' expects 2 argument(s) but got 1")
+
+@test
+fn test_two_declarations_of_one_name_are_a_fault() [io]
+    let res = resolved("fn a()\n    pass\n\nfn a()\n    pass\n\nstruct a\n    x: Int\n")
+    test.assert_eq(count_kind(res, NsyCkDuplicate), 2)
+
+@test
+fn test_shadowing_the_prelude_is_a_warning_kind() [io]
+    let res = resolved("fn println(s: Str)\n    pass\n")
+    test.assert_eq(count_kind(res, NsyCkShadowsPrelude), 1)
+
+@test
+fn test_an_unused_binding_is_reported_and_underscore_is_not() [io]
+    let res = resolved("fn f(a: Int, _b: Int)\n    let x = 1\n    let _ = 2\n    let _y = 3\n")
+    test.assert_eq(count_kind(res, NsyCkUnused), 2)
+    test.assert_eq(nsycheck.fault_message(res.faults[0]), "`a` is never used")
+
+@test
+fn test_names_made_by_declarations_are_known() [io]
+    let text = "register RNG_CONFIG at 0x40 : u32\n    f : 1\n\nstate_machine Door\n    states\n        Closed\n    events\n        Push\n    transitions\n        Closed + Push => Closed\n\nprompt Greet(who: Str) = \"hi\"\n\nfn f()\n    rng_config_write(1)\n    let s = door_step(Closed, Push)\n    let t: DoorState = s\n    let u: DoorEvent = Push\n    let _ = prompt_Greet\n    let _ = t\n    let _ = u\n"
+    let res = resolved(text)
+    test.assert_eq(count_kind(res, NsyCkUnknownName), 0)
+
+@test
+fn test_an_impl_for_a_generic_type_has_its_parameters() [io]
+    let text = "struct Box<T>\n    v: T\n\ntrait De\n    fn de(d: Int) -> Box<T>\n\nimpl De for Box\n    fn de(d: Int) -> Box<T>\n        Box { v: T.de(d) }\n\nenum Maybe<T>\n    Just(v: T)\n\nimpl De for Maybe\n    fn de(d: Int) -> Maybe<T>\n        Just(v: T.de(d))\n"
+    let res = resolved(text)
+    test.assert_eq(count_kind(res, NsyCkUnknownName), 1)
+
+@test
+fn test_type_parameters_and_bounds() [io]
+    let text = "trait Shown\n    fn show(self) -> Str\n\nfn pr<T: Shown, U>(a: T, b: U) -> T\n    a\n\nstruct W<K: Shown>\n    k: K\n\nalias Pair<T> = (T, T)\n\nfn g(a: Vec[Int; 4], b: Deque[Int; 4], c: String[8], d: Map[Str, Int; 4], e: fn(Int) -> Int [io], f: ?Int, g: [Int; 3], h: *Int, i: weak W<Int>, j: dyn Shown, k: (Int, Str), l: (Int)) -> Unit\n    pass\n"
+    let res = resolved(text)
+    test.assert_eq(count_kind(res, NsyCkUnknownName), 0)
+    let bad = resolved("fn pr<T: Missing>(a: T) -> Nope\n    a\n")
+    test.assert_eq(count_kind(bad, NsyCkUnknownName), 2)
+
+@test
+fn test_a_heapless_capacity_is_resolved() [io]
+    let res = resolved("const CAP = 4\n\nfn f(a: Vec[Int; CAP], b: Vec[Int; NOPE])\n    pass\n")
+    test.assert_eq(count_kind(res, NsyCkUnknownName), 1)
+
+@test
+fn test_a_nested_fn_is_visible_after_it() [io]
+    let res = resolved("fn outer() -> Int\n    fn inner(a: Int) -> Int\n        a\n    inner(1)\n")
+    test.assert_eq(list.len(res.faults), 0)
+
+@test
+fn test_every_statement_form_is_walked() [io]
+    let text = "fn f(xs: [Int]) -> Int\n    var total = 0\n    var i = 0\n    while i < 3\n        i += 1\n        if i == 2\n            continue\n        total = total + i\n    for x: Int in xs\n        total = total + x\n        if total > 100\n            break\n    let r = loop\n        break 5\n    let z = if total > 1 then 1 elif total > 0 then 2 else 3\n    let c = r as Int\n    let t = (1, 2)\n    let lst = [1, ...xs]\n    let s = xs[1:2]\n    let u = xs[0]\n    let w = -total\n    let q = t ?? 0\n    let b = total!\n    let sf = xs?.len\n    system\n        total = 0\n    wrapping\n        total = total + 1\n    let msg = \"n=\${total + z + c + u + w + q + b}\"\n    let _ = (s, lst, sf, msg)\n    return total\n"
+    let res = resolved(text)
+    test.assert_eq(count_kind(res, NsyCkUnknownName), 0)
+
+@test
+fn test_asm_operands_and_discharge_blocks_are_walked() [io]
+    let text = "fn f(a: Int) -> Int\n    var out = 0\n    asm arm {\n        \"mov\"\n    }\n    unsafe_discharge [time]\n        out = a\n    out\n"
+    let res = resolved(text)
+    test.assert_eq(count_kind(res, NsyCkUnknownName), 0)
+
+// ── use ─────────────────────────────────────────────────────────────
+
+@test
+fn test_a_use_brings_a_module_and_its_names() [io]
+    let t = std_table()
+    let text = "use std.str\nuse std.list as l\nuse std.str.{trim as tr}\n\nfn f(s: Str)\n    let a = str.len(s)\n    let b = l.len([1])\n    let c = tr(s)\n    let d = str.nope(s)\n"
+    let res = resolve_with(text, t)
+    test.assert_eq(count_kind(res, NsyCkUnknownName), 1)
+    test.assert_eq(count_kind(res, NsyCkUnknownModule), 0)
+
+@test
+fn test_a_use_of_a_module_the_table_lacks_is_a_fault() [io]
+    let res = resolve_with("use std.nosuch\nuse std.str.{missing}\nuse std.str\n\nfn f()\n    pass\n", std_table())
+    test.assert_eq(count_kind(res, NsyCkUnknownModule), 1)
+    test.assert_eq(count_kind(res, NsyCkUnknownName), 1)
+    test.assert_eq(nsycheck.fault_message(res.faults[0]), "no module named `nosuch`")
+
+@test
+fn test_a_glob_imports_every_name_and_two_uses_can_clash() [io]
+    let t = std_table()
+    let res = resolve_with("use std.str.*\n\nfn f()\n    let _ = trim(\"x\")\n", t)
+    test.assert_eq(count_kind(res, NsyCkUnknownName), 0)
+    let clash = resolve_with("use std.str.{len}\nuse std.list.{len}\n\nfn f()\n    let _ = len(\"x\")\n", t)
+    test.assert_eq(count_kind(clash, NsyCkAmbiguous), 1)
+    test.assert_eq(nsycheck.fault_message(clash.faults[0]), "`len` is brought in by more than one `use`")
+
+@test
+fn test_a_declared_name_wins_over_an_imported_one() [io]
+    let res = resolve_with("use std.str.{len}\n\nfn len(a: Int) -> Int\n    a\n\nfn f()\n    let _ = len(1)\n",
+        std_table())
+    test.assert_eq(count_kind(res, NsyCkAmbiguous), 0)
+    test.assert_eq(count_kind(res, NsyCkArity), 0)
+
+@test
+fn test_a_module_is_known_without_a_use() [io]
+    let res = resolve_with("fn f()\n    let _ = list.len([1])\n    let _ = list.nope([1])\n", std_table())
+    test.assert_eq(count_kind(res, NsyCkUnknownName), 1)
+
+@test
+fn test_dotted_module_paths() [io]
+    let t = std_table()
+    let res = resolve_with("use core.time\n\nfn f()\n    let _ = core.rt.spawn(1)\n    let _ = core.rt.nope(1)\n    let _ = time.now()\n    let _ = bsp.board.init()\n    let _ = unknownroot.deep.call()\n",
+        t)
+    test.assert_eq(count_kind(res, NsyCkUnknownName), 2)
+    test.assert_eq(count_kind(res, NsyCkUnknownModule), 0)
+
+@test
+fn test_a_qualified_type_and_a_qualified_pattern() [io]
+    let t = nsycheck.table_merge(std_table(), nsycheck.table_from([nsycheck.symbol("Point", NsySymStruct, "geo")], []))
+    let res = resolve_with("use geo\n\nfn f(p: geo.Point, q: geo.Missing, r: nope.Point)\n    let a = geo.Point { x: 1 }\n    match p\n        geo.Point { x } => x\n        geo.Missing(y) => 1\n        _ => 0\n",
+        t)
+    test.assert_eq(count_kind(res, NsyCkUnknownName), 3)
+
+// ── queries over a resolution ───────────────────────────────────────
+
+@test
+fn test_a_binding_is_found_by_offset_and_its_peers_with_it() [io]
+    let text = "fn f()\n    let total = 1\n    let _ = total\n"
+    let res = resolved(text)
+    match nsycheck.binding_at(res, at(text, "total\n") + 1)
+        Some(b) =>
+            test.assert_eq(b.name, "total")
+            test.assert(not b.is_def)
+        None    => test.fail("the use site was bound to nothing")
+    test.assert_eq(list.len(nsycheck.references_at(res, at(text, "total\n"))), 2)
+    test.case("an offset on nothing answers nothing")
+    test.assert_eq(list.len(nsycheck.references_at(res, 3)), 1)
+    test.assert_eq(list.len(nsycheck.references_at(res, 10000)), 0)
+    match nsycheck.binding_at(res, 10000)
+        Some(b) => test.fail("a binding past the end")
+        None    => test.assert(true)
+    match nsycheck.binding_at(resolved(""), 0)
+        Some(b) => test.fail("a binding in an empty file")
+        None    => test.assert(true)
+
+@test
+fn test_two_x_es_in_two_functions_are_two_answers() [io]
+    let text = "fn a()\n    let x = 1\n    let _ = x\n\nfn b()\n    let x = 2\n    let _ = x\n"
+    let res = resolved(text)
+    test.assert_eq(list.len(nsycheck.references_at(res, at(text, "x = 1"))), 2)
+
+@test
+fn test_references_to_an_external_symbol_match_by_module_and_name() [io]
+    let t = std_table()
+    let text = "use std.str\n\nfn f(s: Str)\n    let a = str.trim(s)\n    let b = str.trim(s)\n    let _ = (a, b)\n"
+    let res = resolve_with(text, t)
+    test.assert_eq(list.len(nsycheck.references_at(res, at(text, "trim(s)\n    let b") + 1)), 2)
+
+@test
+fn test_bindings_are_in_source_order_for_every_fixture() [fs, io]
+    for name in ["exprs", "stmts", "decls", "embedded", "when", "family", "script", "lax", "faults_angle", "faults_brace",
+                 "faults_bracket", "faults_decls", "faults_embedded", "faults_eof", "faults_first", "faults_lex",
+                 "faults_paren", "faults_stmts", "faults_tuple", "faults_types"]
+        test.case(name)
+        let text = read_fixture(name)
+        let res = resolved(text)
+        var last = -1
+        for b in res.bindings
+            test.assert(b.span.start >= last)
+            test.assert(b.span.stop <= str.len(text))
+            last = b.span.start
+        for f in res.faults
+            test.assert(f.span.stop <= str.len(text))
+            test.assert(str.len(nsycheck.fault_message(f)) > 0)
+
+@test
+fn test_every_fault_kind_has_a_message() [io]
+    let sp = NsySpan { start: 0, stop: 0 }
+    for k in [NsyCkUnknownName, NsyCkUnknownModule, NsyCkUnknownField, NsyCkUnknownVariant, NsyCkDuplicate,
+              NsyCkAmbiguous, NsyCkArity, NsyCkShadowsPrelude, NsyCkUnused]
+        let f = NsyCheckFault { kind: k, name: "A.b", span: sp, wanted: 1, got: 2 }
+        test.assert(str.len(nsycheck.fault_message(f)) > 0)
+
+@test
+fn test_the_same_name_imported_twice_is_one_candidate() [io]
+    let res = resolve_with("use std.str.{trim}\nuse std.str.*\n\nfn f()\n    let _ = trim(\"x\")\n", std_table())
+    test.assert_eq(count_kind(res, NsyCkAmbiguous), 0)
+
+@test
+fn test_a_module_path_starts_only_at_a_module() [io]
+    let t = std_table()
+    let text = "use core.rt\nuse std.str.{trim}\n\nfn list(a: Int) -> Int\n    a\n\nfn g() -> Int\n    1\n\nfn f(x: Int)\n    let _ = rt.spawn.deeper(1)\n    let _ = trim.a.b(1)\n    let _ = g().a.b(1)\n    let _ = x.a.b(1)\n    let _ = list.a.b(1)\n"
+    let res = resolve_with(text, t)
+    test.assert_eq(count_kind(res, NsyCkUnknownName), 0)
+
+@test
+fn test_fields_of_a_struct_from_the_table_are_checked() [io]
+    let other = table_of("pub struct Shared\n    x: Int\n", "other")
+    let t = nsycheck.table_merge(std_table(), other)
+    let res = resolve_with("use other.*\n\nfn f()\n    let a = Shared { x: 1 }\n    let b = Shared { y: 1 }\n    let c = Elsewhere { y: 1 }\n",
+        t)
+    test.assert_eq(count_kind(res, NsyCkUnknownField), 1)
+    test.case("a struct whose fields the table does not list is not checked")
+    let bare = nsycheck.table_from([nsycheck.symbol("Opaque", NsySymStruct, "other")], [])
+    test.assert_eq(count_kind(resolve_with("use other\n\nfn f()\n    let a = Opaque { y: 1 }\n", bare), NsyCkUnknownField),
+        0)
+    test.case("and a name that is not a struct has no fields to check")
+    test.assert_eq(count_kind(resolved("enum E\n    A\n\nfn f()\n    let a = E { y: 1 }\n"), NsyCkUnknownField),
+        0)
