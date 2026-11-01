@@ -1,0 +1,200 @@
+// Every declaration form that is not embedded.
+
+use std.str
+use std.list as lst
+use a.b.c
+use a.b.{c, d}
+use a.b.{c as e, d}
+use a.*
+pub use a.b
+
+const LIMIT = 10
+const NAME: Str = "x"
+pub const EXPORTED: Int = 1
+
+alias Pair<T> = (T, T)
+pub alias Handler = fn(Int) -> Int [io]
+alias Numbers = [Int]
+
+@derive(Eq, Ord)
+pub struct Point
+    x: Int
+    y: Int = 0
+    var z: Int
+    mut w: Int
+    @be tag: u16
+    @le @default(5) count: u32
+    @rename("id") name: Str
+    @default(DEFAULT_LIMIT) limit: Int
+
+struct Generic<T, U: Ord, V: Ord + Display>
+    first: T
+    second: U
+
+struct Holder<D: flash.Flash, S: Read[e]>
+    d: D
+
+@value
+enum Color
+    Red
+    Green
+    Blue
+
+pub enum Shape<T>
+    Circle(radius: T)
+    Rect(w: T, h: T)
+    Empty
+
+fn plain()
+    pass
+
+pub fn public_fn(a: Int, b: Str = "x") -> Int
+    a
+
+async fn asynchronous() -> Int [async]
+    1
+
+const fn constant() -> Int
+    1
+
+@inline
+@test
+fn annotated()
+    pass
+
+@pure
+pub fn annotated_both_sides()
+    pass
+
+fn generic<T, U: Ord + Eq>(x: T, y: U) -> T
+    x
+
+fn bound_effect<S: Read[e]>(s: S) -> Int [e]
+    1
+
+fn effects_all() [io, net, ai, hw, fs, ffi, time, rand, mutate, mcp, ipc, async, expect_invariant]
+    pass
+
+fn effects_empty() []
+    pass
+
+fn effects_poly<F: Call[f]>(g: F) [f, io]
+    pass
+
+fn params(self, var self2: Int, mut m: Int, _: Int, var _: Int, mut _: Int)
+    pass
+
+fn with_self(self)
+    pass
+
+fn var_self(var self)
+    pass
+
+fn mut_self(mut self)
+    pass
+
+fn readonly_result() -> readonly [Int]
+    []
+
+@ffi("c")
+fn external(x: Int) -> Int
+
+@intent.verify(x)
+fn dotted()
+    pass
+
+@satisfies(REQ-001)
+@satisfies(REQ-DNS-001)
+@tag(system)
+@limits(3, 2.5, true, false, "text")
+@when(uart = "semihost")
+@when(flag = true)
+@when(flag = false)
+@when(board = other)
+fn many_args()
+    pass
+
+fn function_types(f: fn(Int, Str) -> Bool, g: fn() -> Unit [io], h: fn(Int) -> (fn() -> Int) [mutate]) -> fn(Int) -> Int [io]
+    f
+
+fn types(a: ?Int, b: ??Int, c: weak Node, d: dyn Show, e: *Int, f: *const Int, g: [u8; 16], h: [[Int]], i: (Int, Str, Bool), j: (), k: (Int), l: m.Type, n: m.Gen<Int>, o: Vec<Vec<Int>>, p: Map<Str, Vec<Vec<Int>>>, q: ?[Int])
+    pass
+
+fn heapless(a: Vec[u8; 8], b: Deque[Int; 4], c: String[32], d: Map[Str, Int; 16])
+    pass
+
+trait Show
+    fn show(self) -> Str
+
+trait Container<T>[e]: Ord
+    type Item
+    type Key = Int
+    fn get(self, i: Int) -> T [e]
+    async fn fetch(self) -> T
+    fn size<U>(self, u: U) -> Int
+        0
+
+trait Multi: a.Ord + Eq
+    fn m(self)
+
+trait Empty
+    fn nothing(self)
+
+trait Plain[e, f]
+    fn run(self) [e, f]
+
+impl Show for Point
+    fn show(self) -> Str
+        "point"
+
+impl Container<Int>[io] for Bag
+    type Item = Int
+    fn get(self, i: Int) -> Int [io]
+        i
+
+impl Show for [Int]
+    fn show(self) -> Str
+        "list"
+
+impl Show for ?Int
+    pass
+
+impl Show for (Int, Str)
+    pass
+
+impl Show for [Int; 4]
+    pass
+
+impl geo.Show for Point
+
+impl Point
+    fn new(x: Int) -> Point
+        Point { x: x, y: 0 }
+    @inline
+    fn norm(self) -> Int
+        self.x
+
+impl Tr[] for Pure
+    pass
+
+impl Tr<Vec<Int>> for Nested
+    pass
+
+impl Tr<A, B> for Pair
+    pass
+
+impl Tr<Vec<Vec<Int>>> for Deep
+    pass
+
+static BUFFER: [u8; 64]
+static FIXED: [u8; 16] at 0x2000_0000
+
+frame Packet = Header ++ Body
+frame Stack = Eth ++ Ip ++ [Tcp]
+
+prompt Greeting(name: Str) = "Hello {name}"
+prompt Derived: Greeting
+    name = "world"
+    append "extra"
+
+prompt Eof(x: Int) = "tail"

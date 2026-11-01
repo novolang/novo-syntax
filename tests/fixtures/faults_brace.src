@@ -1,0 +1,2 @@
+fn a()
+    let v = Point { x: 1, y: 2

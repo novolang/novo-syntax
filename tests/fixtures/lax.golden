@@ -1,0 +1,48 @@
+Program 6
+  Struct Bare tparams=- fields=0 annots=0 pub=0
+  Trait Marker tparams=- effparams=- bounds=- assoc=0 members=0 annots=0 pub=0
+  Impl trait=Marker for=Bare targs=0 effs=- effw=0 assoc=0 fns=0 pass=0
+  Fn f async=0 const=0 tparams=- params=1 ret=0 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+    Param a mut=0 default=0
+      TName Int
+    Body 4
+      ExprStmt
+        Call 1
+          Var g
+          Arg label=- var=0
+            Lit Int 1
+      Let t mut=0 ty=0
+        Tuple 1
+          Lit Int 1
+      Let v mut=0 ty=0
+        ListLit 1
+          Lit Int 1
+      Let p mut=0 ty=0
+        StructLit Point 1
+          SField x
+            Lit Int 1
+  Enum Mixed tparams=- variants=1 annots=0 pub=0
+    Variant A 0
+  Fn trailing_commas async=0 const=0 tparams=- params=1 ret=0 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+    Param a mut=0 default=0
+      TGeneric Vec 1
+        TName Int
+    Body 1
+      ExprStmt
+        Match 3
+          Var a
+          Arm guard=0
+            PList 1
+              PLit Int 1
+            Body expr
+              Lit Int 0
+          Arm guard=0
+            PEnum Some 1 parens=1
+              PLit Int 1
+            Body expr
+              Lit Int 1
+          Arm guard=0
+            PStruct Point 1 rest=0
+              PField x short
+            Body expr
+              Lit Int 2

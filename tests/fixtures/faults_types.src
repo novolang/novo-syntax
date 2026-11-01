@@ -1,0 +1,2 @@
+fn f(a: fn(Int) -> , b: [Int; x], c: Vec[u8], d: (Int,), e: , f: Map[Int, Int])
+    pass

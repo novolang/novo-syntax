@@ -1,0 +1,183 @@
+Program 7
+  Fn a async=0 const=0 tparams=- params=1 ret=1 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+    Param x mut=0 default=0
+      TName Int
+    Ret
+      TName Int
+    Body 29
+      StmtError
+      Let z mut=0 ty=0
+        Lit Int 1
+      Return v=1
+        Var z
+      StmtError
+      Pass
+      StmtError
+      Pass
+      StmtError
+      Pass
+      For ty=0
+        PError
+        Var xs
+        Body 1
+          StmtError
+      While
+        ExprError
+        Body 1
+          StmtError
+      StmtError
+      StmtError
+      Pass
+      StmtError
+      Pass
+      StmtError
+      StmtError
+      Pass
+      StmtError
+      Pass
+      StmtError
+      Pass
+      StmtError
+      Pass
+      StmtError
+      Pass
+      StmtError
+      StmtError
+  Fn b async=0 const=0 tparams=- params=0 ret=0 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+    Body 3
+      ExprStmt
+        Match 4
+          Var x
+          Arm guard=0
+            PError
+            Body expr
+              ExprError
+          Arm guard=0
+            PLit Int 2
+            Body expr
+              Lit Int 3
+          Arm guard=0
+            PError
+            Body expr
+              ExprError
+          Arm guard=0
+            PWild
+            Body expr
+              Lit Int 5
+      StmtError
+      Let k mut=0 ty=0
+        Lit Int 1
+  Fn c async=0 const=0 tparams=- params=0 ret=0 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+    Body 2
+      Pass
+      StmtError
+  Fn d async=0 const=0 tparams=- params=0 ret=0 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+    Body 14
+      StmtError
+      Pass
+      StmtError
+      Pass
+      StmtError
+      Pass
+      StmtError
+      Pass
+      StmtError
+      Pass
+      StmtError
+      StmtError
+      StmtError
+      ExprStmt
+        Match 5
+          Var z
+          Arm guard=0
+            PLit -Str "x"
+            Body expr
+              Lit Int 1
+          Arm guard=0
+            PError
+            Body expr
+              ExprError
+          Arm guard=0
+            PError
+            Body expr
+              ExprError
+          Arm guard=0
+            PError
+            Body expr
+              ExprError
+          Arm guard=0
+            PWild
+            Body expr
+              Lit Int 7
+  Fn e async=0 const=0 tparams=- params=0 ret=0 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+    Body 2
+      Let r mut=0 ty=0
+        Match 5
+          Var x
+          Arm guard=0
+            PError
+            Body expr
+              ExprError
+          Arm guard=0
+            PError
+            Body expr
+              ExprError
+          Arm guard=0
+            PError
+            Body expr
+              ExprError
+          Arm guard=0
+            PError
+            Body expr
+              ExprError
+          Arm guard=0
+            PLit Int 5
+            Body expr
+              Var foo
+      Pass
+  Fn assembly async=0 const=0 tparams=- params=0 ret=0 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+    Body 1
+      Asm cortex_m inline=0 "nop"
+        AsmClobber "memory"
+  Fn after async=0 const=0 tparams=- params=0 ret=0 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+    Body 1
+      Pass
+FAULT 4:11 expected an expression
+FAULT 7:7 expected an expression
+FAULT 9:8 expected an indented block
+FAULT 11:11 expected the arms of the `match`, indented
+FAULT 13:8 expected a pattern
+FAULT 15:9 expected an expression
+FAULT 17:11 expected a type
+FAULT 18:8 expected an expression
+FAULT 20:12 expected the end of the line
+FAULT 22:8 expected a name
+FAULT 23:8 expected a name
+FAULT 25:7 expected a name
+FAULT 27:8 expected a type
+FAULT 29:14 expected the end of the line
+FAULT 31:13 expected an expression
+FAULT 33:9 expected the end of the line
+FAULT 34:7 expected a name
+FAULT 38:12 expected an indented block
+FAULT 40:8 expected a pattern
+FAULT 42:11 expected the arms of the `match`, indented
+FAULT 47:8 unexpected indentation
+FAULT 51:10 expected an indented block
+FAULT 53:7 expected a name
+FAULT 54:4 expected an indented block
+FAULT 55:20 expected an indented block
+FAULT 57:17 expected an expression
+FAULT 59:24 expected an indented block
+FAULT 61:13 expected the end of the line
+FAULT 62:27 expected the end of the line
+FAULT 63:33 expected the end of the line
+FAULT 66:13 expected a number
+FAULT 67:8 expected a string without interpolation
+FAULT 68:9 expected a number
+FAULT 73:22 expected the end of the line
+FAULT 74:22 expected the end of the line
+FAULT 75:17 expected an expression
+FAULT 76:17 expected an indented block
+FAULT 83:15 expected `=`
+FAULT 84:17 expected `:`

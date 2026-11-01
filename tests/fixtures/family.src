@@ -1,0 +1,6 @@
+// A heapless capacity that is an expression and not a literal.  The
+// compiler resolves it in a later stage, so `novo parse --ast` on a bare
+// file cannot confirm this one.
+
+fn sized(a: Vec[u8; CAP + 4], b: Deque[Int; cfg.N], c: String[if big then 64 else 8], d: Map[Str, Int; 2 * N])
+    pass

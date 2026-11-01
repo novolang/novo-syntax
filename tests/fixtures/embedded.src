@@ -1,0 +1,101 @@
+// The declarations of the embedded and declarative dialects.
+
+error_kind ParseError
+    Eof code: "E001"
+    BadByte(at: Int, found: Int) code: "E002"
+
+state_machine Door
+    states
+        Open
+        Closed(by: Int)
+    events
+        Push
+        Pull(force: Int)
+    transitions
+        (Open, Push) => Closed(1)
+        (Closed(_), Pull(f)) if f > 3 => Open
+        (_, _) => Open
+
+register CTRL at 0x4000 : u32
+    field en : 1
+    field mode : 3 @ 1
+
+register ARR[4] at 0x100 stride 8 : u16
+
+register PLAIN at 4096 : u8
+
+register WIDE at 0x10 : u64
+
+peripheral UART at 0x4000_0000
+    register DATA at 0x0 : u32
+    register STATUS at 0x4 : u32
+        field ready : 1 @ 0
+        field busy : 1
+
+peripheral type Timer
+    register COUNT at 0x0 : u32
+
+pub peripheral type Exported
+    register ONE at 0x0 : u16
+
+memory_map Layout
+    region FLASH at 0x0 size 512K
+    region RAM at 0x2000_0000 size 64KB
+    region SCRATCH at 4096 size 0x1000
+    region BIG at 0x8000_0000 size 1M
+    entry_point reset
+    section .text in FLASH
+    section .text.boot in FLASH
+    section .data in FLASH load_to RAM
+    section .boot2 in FLASH pad_to 256
+    section .pad in FLASH pad_to 4K
+    section .ivt in FLASH words [0xDEAD, 0xBEEF]
+
+vector_table cortex_m at 0x0
+    stack_top _estack
+    reset reset_handler
+    irqs from bsp.Nrf52840
+
+vector_table cortex_m
+    irqs uart0 = 2, rtc0 = 11
+    nmi nmi_handler
+
+vector_table riscv at 0x1000
+    irqs from chips.Esp
+
+vector_table plain
+    reset boot
+
+bsp Board
+    arch "arm"
+    chip "nrf52840"
+    vendor "nordic"
+    target_triple "thumbv7em"
+    runtime "bare"
+    startup "novo"
+    irq_suffix "_irq"
+    cpu_clock_hz 64000000
+    irq uart0 vector 2
+    irq tim vector 3 alias t1, t2
+    board
+        led 13
+        button 14
+    devices
+        imu Bmi from "pkg" on i2c0 addr 0x68
+    memory_map Inner
+        region FLASH at 0x0 size 1M
+    peripheral GPIO at 0x5000_0000
+        register OUT at 0x0 : u32
+
+fn assembly()
+    asm cortex_m { "cpsid i" }
+    asm riscv { "csrsi mstatus, 8" } clobbers "memory"
+    asm riscv { "nop" } clobbers "memory", "cc"
+    asm cortex_m
+        "msr control, r2"
+        input stack = sp @ "{r0}"
+        output result: Int @ "={r1}"
+        clobber "memory"
+    asm riscv
+        """csrs mie, {lines}"""
+        input lines = LINES @ "r"

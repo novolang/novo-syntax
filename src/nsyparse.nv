@@ -1,0 +1,2895 @@
+// nsyparse.nv — the tokens to the tree.
+//
+// A hand-written recursive-descent parser over the grammar in
+// `compiler/lib/parser.mly`.  The reference is LALR(1); the places where
+// recursive descent has to make a decision the item sets make for
+// menhir are named where they occur:
+//
+//   * `(a, b) => e` against the tuple `(a, b)`: `group_end` finds the
+//     bracket that closes the group and looks one token past it.
+//   * `if c then a else b` against an `if` with an indented block: the
+//     token after the condition decides, `then` or a newline.
+//   * `a = b` and `a += b` against the expression `a`: the expression
+//     is parsed first and an assignment operator after it makes the
+//     statement an assignment.
+//   * `>>` closing two generics at once: `close_angle` splits the token
+//     and remembers the second `>` it owes.
+//
+// A PARSE NEVER ANSWERS "NO TREE".  A file being typed is broken most of
+// the time it is looked at, and an editor that got nothing back would
+// have no outline for as long as the author was mid-edit.  A fault is
+// recorded, the statement or declaration it broke becomes an error node
+// covering the lines that were skipped, and parsing resumes at the next
+// line that starts at the same level.  The fault list is the account of
+// what went wrong; the error node carries nothing.
+//
+// The grammar the compiler's own parser has is the grammar this one
+// reads, with these differences on purpose:
+//   * the tree is the written form (see `nsyast`), so desugarings the
+//     reference does at parse time are not done here;
+//   * a trailing comma is accepted in every bracketed list;
+//   * the semantic checks the reference makes inside grammar actions
+//     (a struct with no fields, a duplicated default, a device line's
+//     shape) are `nsycheck`'s business, and the words of the embedded
+//     declarations are checked only as far as the grammar needs to read
+//     them.
+
+use std.str
+use std.list
+use std.math
+use nsytoken
+use nsylex
+use nsyast
+
+// ── the result types ────────────────────────────────────────────────
+
+// What went wrong, named.
+pub enum NsyParseKind
+    // A particular construct was needed: "`)`", "a name", "a type".
+    NsyPfExpected(what: Str)
+    // A token that begins nothing at this position.
+    NsyPfUnexpected
+    // A bracket was opened and the text ended its list without closing
+    // it.
+    NsyPfUnclosed(open: NsyPunct)
+    // A header that takes an indented block had none.
+    NsyPfMissingBody
+    // A `match` whose subject was followed by no arms.
+    NsyPfMissingArms
+    // Indentation where none was expected.
+    NsyPfBadIndent
+    // A fault the lexer already reported, passed on.
+    NsyPfLexical(fault: NsyFaultKind)
+
+// One fault.  `span` is the token the parser was at; `resumed_at` is
+// the span of source that was skipped to get back to a place parsing
+// could continue, or `None` when nothing was skipped.
+pub struct NsyParseFault
+    kind: NsyParseKind
+    span: NsySpan
+    resumed_at: ?NsySpan
+
+// A parsed file: the tree, and every fault met on the way.  A tree with
+// no faults is a tree of the file as written.
+pub struct NsyParseResult
+    tree: NsyTree
+    faults: [NsyParseFault]
+
+// One expression, parsed on its own, with its faults.
+pub struct NsyExprResult
+    expr: NsyExpr
+    faults: [NsyParseFault]
+
+// One type, parsed on its own, with its faults.
+pub struct NsyTypeResult
+    ty: NsyType
+    faults: [NsyParseFault]
+
+// ── parser state ────────────────────────────────────────────────────
+
+// The cursor over the token list, and what has gone wrong so far.
+//
+// `toks` has the comments, blank-line runs and fault tokens taken out
+// and ends in EOF tokens: the real one at `end_at`, and four more so that
+// a look ahead of four tokens never runs off the list.  `last` is the end offset of the last real
+// token consumed, which is where a node's span ends: layout tokens have
+// empty spans at the line break and would stretch a node over it.
+// `broken` is set by a fault and cleared when a statement or
+// declaration has been recovered, so a recovery that already happened
+// inside a block is not repeated by the statement around it.
+// `gt_owed` is the number of closing `>` that a consumed `>>` or `>>>`
+// still owes the generics around it.
+struct P
+    src: NsySource
+    toks: [NsyToken]
+    end_at: Int
+    var i: Int
+    var last: Int
+    var faults: [NsyParseFault]
+    var fault_at: Int
+    var broken: Bool
+    var gt_owed: Int
+
+fn new_parser(src: NsySource, toks: [NsyToken]) -> P
+    var kept: [NsyToken] = []
+    var eof_at = str.len(src.text)
+    for t in toks
+        if t.kind == NsyTkEof
+            eof_at = t.span.start
+        else if not nsytoken.is_trivia(t) and not nsytoken.is_fault(t)
+            list.push(kept, t)
+    let n = list.len(kept)
+    var pad = 0
+    while pad < 5
+        list.push(kept, NsyToken { kind: NsyTkEof, span: NsySpan { start: eof_at, stop: eof_at } })
+        pad = pad + 1
+    P { src: src, toks: kept, end_at: n, i: 0, last: 0, faults: [], fault_at: 0 - 1,
+        broken: false, gt_owed: 0 }
+
+// The lexer's own faults, as parse faults, ahead of the parser's.
+fn lexical_faults(toks: [NsyToken]) -> [NsyParseFault]
+    var out: [NsyParseFault] = []
+    for t in nsytoken.faults(toks)
+        let NsyTkFault(kind) = t.kind else continue
+        list.push(out, NsyParseFault { kind: NsyPfLexical(kind), span: t.span, resumed_at: None })
+    out
+
+// ── token access ────────────────────────────────────────────────────
+
+fn tok_at(p: P, j: Int) -> NsyToken
+    p.toks[j]
+
+fn is_kw(p: P, j: Int, k: NsyKeyword) -> Bool
+    match tok_at(p, j).kind
+        NsyTkKeyword(x) => x == k
+        _               => false
+
+fn is_pu(p: P, j: Int, k: NsyPunct) -> Bool
+    match tok_at(p, j).kind
+        NsyTkPunct(x) => x == k
+        _             => false
+
+fn is_ident(p: P, j: Int) -> Bool
+    match tok_at(p, j).kind
+        NsyTkIdent => true
+        _          => false
+
+fn is_newline(p: P, j: Int) -> Bool
+    match tok_at(p, j).kind
+        NsyTkNewline => true
+        _            => false
+
+fn is_indent(p: P, j: Int) -> Bool
+    match tok_at(p, j).kind
+        NsyTkIndent => true
+        _           => false
+
+fn is_dedent(p: P, j: Int) -> Bool
+    match tok_at(p, j).kind
+        NsyTkDedent => true
+        _           => false
+
+fn is_eof(p: P, j: Int) -> Bool
+    match tok_at(p, j).kind
+        NsyTkEof => true
+        _        => false
+
+fn is_int(p: P, j: Int) -> Bool
+    match tok_at(p, j).kind
+        NsyTkInt(v, r, d) => true
+        _                 => false
+
+fn is_str(p: P, j: Int) -> Bool
+    match tok_at(p, j).kind
+        NsyTkStr(f, s) => true
+        _              => false
+
+fn at_kw(p: P, k: NsyKeyword) -> Bool
+    is_kw(p, p.i, k)
+
+fn at_pu(p: P, k: NsyPunct) -> Bool
+    is_pu(p, p.i, k)
+
+// The source text of the token at `j`.
+fn text_at(p: P, j: Int) -> Str
+    nsytoken.slice(p.src, tok_at(p, j).span)
+
+// Is the token at `j` one that ends a block or a file?
+fn at_end(p: P) -> Bool
+    is_dedent(p, p.i) or is_eof(p, p.i)
+
+fn advance(var p: P)
+    let t = tok_at(p, p.i)
+    match t.kind
+        NsyTkNewline | NsyTkIndent | NsyTkDedent | NsyTkEof => ()
+        _                                                   =>
+            p.last = t.span.stop
+    if p.i < p.end_at
+        p.i = p.i + 1
+
+fn accept_kw(var p: P, k: NsyKeyword) -> Bool
+    if at_kw(p, k)
+        advance(var p)
+        return true
+    false
+
+fn accept_pu(var p: P, k: NsyPunct) -> Bool
+    if at_pu(p, k)
+        advance(var p)
+        return true
+    false
+
+// The span from the first byte of the token at `i0` to the end of the
+// last real token consumed.
+fn span_from(p: P, i0: Int) -> NsySpan
+    let start = tok_at(p, i0).span.start
+    var stop = p.last
+    if stop < start
+        stop = start
+    NsySpan { start: start, stop: stop }
+
+// An empty span at the current token: where a node that is missing
+// would have been.
+fn here_span(p: P) -> NsySpan
+    let s = tok_at(p, p.i).span.start
+    NsySpan { start: s, stop: s }
+
+// ── faults ──────────────────────────────────────────────────────────
+
+// Record a fault at the current token, once per token: a parse that has
+// already failed here would only repeat itself on every enclosing rule.
+fn fail(var p: P, kind: NsyParseKind)
+    p.broken = true
+    if p.fault_at == p.i
+        return
+    p.fault_at = p.i
+    list.push(p.faults, NsyParseFault { kind: kind, span: tok_at(p, p.i).span, resumed_at: None })
+
+fn expect_pu(var p: P, k: NsyPunct)
+    if at_pu(p, k)
+        advance(var p)
+    else
+        fail(var p, NsyPfExpected("`" + nsytoken.punct_text(k) + "`"))
+
+// Close a bracket opened with `open`.
+fn expect_close(var p: P, open: NsyPunct, k: NsyPunct)
+    if at_pu(p, k)
+        advance(var p)
+    else
+        fail(var p, NsyPfUnclosed(open))
+
+fn expect_kw(var p: P, k: NsyKeyword)
+    if at_kw(p, k)
+        advance(var p)
+    else
+        fail(var p, NsyPfExpected("`" + nsytoken.keyword_text(k) + "`"))
+
+fn expect_newline(var p: P)
+    if is_newline(p, p.i)
+        advance(var p)
+    else
+        fail(var p, NsyPfExpected("the end of the line"))
+
+// A name.  A missing one answers `""` and records the fault.
+fn expect_ident(var p: P) -> Str
+    if is_ident(p, p.i)
+        let s = text_at(p, p.i)
+        advance(var p)
+        return s
+    fail(var p, NsyPfExpected("a name"))
+    ""
+
+// A name in a binding position: an identifier, or a bare `_`.
+fn expect_binder(var p: P) -> Str
+    if at_kw(p, NsyKwUnderscore)
+        advance(var p)
+        return "_"
+    expect_ident(var p)
+
+// A name that may be qualified by one module: `Point` or `geo.Point`.
+fn expect_path(var p: P) -> Str
+    var name = expect_ident(var p)
+    if at_pu(p, NsyPuDot) and is_ident(p, p.i + 1)
+        advance(var p)
+        name = name + "." + expect_ident(var p)
+    name
+
+// ── recovery ────────────────────────────────────────────────────────
+
+// Did the last token consumed end a line or a block?  A statement whose
+// own rules went on to eat its newline has already left the broken line
+// behind.
+fn after_line_end(p: P) -> Bool
+    match tok_at(p, p.i - 1).kind
+        NsyTkNewline | NsyTkDedent => true
+        _                          => false
+
+// Skip to the end of the logical line the cursor is in, and past the
+// indented block that line opens, if it opens one.  A dedent that would
+// close the enclosing block is left for the caller.  `from` is the token
+// the broken item began at: if the item has consumed something and its
+// line is over, there is no line to skip, only a block that may follow.
+fn skip_line(var p: P, from: Int)
+    var depth = 0
+    var going = not (p.i > from and after_line_end(p))
+    while going
+        if is_eof(p, p.i) or is_dedent(p, p.i) and depth == 0
+            going = false
+        else if is_newline(p, p.i) and depth == 0
+            advance(var p)
+            going = false
+        else
+            if is_indent(p, p.i)
+                depth = depth + 1
+            else if is_dedent(p, p.i)
+                depth = depth - 1
+            advance(var p)
+    if is_indent(p, p.i)
+        var d = 0
+        var inside = true
+        while inside
+            if is_indent(p, p.i)
+                d = d + 1
+            else if is_dedent(p, p.i)
+                d = d - 1
+            advance(var p)
+            if d == 0 or is_eof(p, p.i)
+                inside = false
+
+// A broken statement or declaration is over: skip the rest of its
+// line, say how much was skipped on the fault, and answer the span the
+// error node covers.
+fn recover(var p: P, i0: Int) -> NsySpan
+    let from = tok_at(p, i0).span.start
+    skip_line(var p, i0)
+    p.broken = false
+    let sp = NsySpan { start: from, stop: math.max(p.last, from) }
+    let n = list.len(p.faults)
+    if n > 0 and p.faults[n - 1].resumed_at == None
+        let f = p.faults[n - 1]
+        p.faults[n - 1] = NsyParseFault { kind: f.kind, span: f.span, resumed_at: Some(sp) }
+    sp
+
+// ── literals ────────────────────────────────────────────────────────
+
+fn str_has_hole(segs: [NsyStrSeg]) -> Bool
+    for s in segs
+        match s
+            NsySegHole(sp, hts) =>
+                return true
+            NsySegLit(sp)       => ()
+    false
+
+fn kw_lit_kind(k: NsyKeyword) -> ?NsyLitKind
+    match k
+        NsyKwTrue  => Some(NsyLitBool(true))
+        NsyKwFalse => Some(NsyLitBool(false))
+        NsyKwNull  => Some(NsyLitNull)
+        _          => None
+
+// The literal the token at `j` is, or `None` when it is not one or is a
+// string with a hole in it.
+fn lit_kind(p: P, j: Int) -> ?NsyLitKind
+    let t = tok_at(p, j)
+    match t.kind
+        NsyTkInt(value, radix, digits) => Some(NsyLitInt(value, radix))
+        NsyTkIntMin                    => Some(NsyLitIntMin)
+        NsyTkFloat(value)              => Some(NsyLitFloat(value))
+        NsyTkStr(form, segs)           => str_lit_kind(p, t, form, segs)
+        NsyTkKeyword(k)                => kw_lit_kind(k)
+        _                              => None
+
+fn str_lit_kind(p: P, t: NsyToken, form: NsyStrForm, segs: [NsyStrSeg]) -> ?NsyLitKind
+    if str_has_hole(segs)
+        return None
+    let value = nsytoken.str_value(p.src, t) ?? ""
+    if form == NsyStrChar
+        return Some(NsyLitChar(str.byte_at_or(value, 0, 0)))
+    Some(NsyLitStr(value, form))
+
+// Consume the literal the cursor is at, whose kind the caller has read.
+fn take_lit(var p: P, k: NsyLitKind) -> NsyLit
+    let sp = tok_at(p, p.i).span
+    advance(var p)
+    NsyLit { kind: k, span: sp }
+
+// An integer literal, or a fault and a zero.
+fn expect_int(var p: P) -> NsyLit
+    match tok_at(p, p.i).kind
+        NsyTkInt(value, radix, digits) =>
+            return take_lit(var p, NsyLitInt(value, radix))
+        _                              =>
+            pass
+    fail(var p, NsyPfExpected("a number"))
+    zero_lit(here_span(p))
+
+// The value of an integer literal, or a fault and zero.
+fn expect_count(var p: P) -> Int
+    match tok_at(p, p.i).kind
+        NsyTkInt(value, radix, digits) =>
+            advance(var p)
+            return value
+        _                              =>
+            pass
+    fail(var p, NsyPfExpected("a number"))
+    0
+
+fn zero_lit(sp: NsySpan) -> NsyLit
+    NsyLit { kind: NsyLitInt(0, NsyRadixDec), span: sp }
+
+// ── types ───────────────────────────────────────────────────────────
+
+fn p_type(var p: P) -> NsyType
+    let i0 = p.i
+    let kind = type_kind(var p)
+    NsyType { kind: kind, span: span_from(p, i0) }
+
+fn err_type(p: P) -> NsyType
+    NsyType { kind: NsyTyError, span: here_span(p) }
+
+fn type_kind(var p: P) -> NsyTypeKind
+    if at_pu(p, NsyPuQuestion)
+        advance(var p)
+        return NsyTyOpt(p_type(var p))
+    if at_pu(p, NsyPuNullCoal)
+        let i0 = p.i
+        advance(var p)
+        let inner = p_type(var p)
+        return NsyTyOpt(NsyType { kind: NsyTyOpt(inner), span: span_from(p, i0 + 1) })
+    if accept_kw(var p, NsyKwWeak)
+        return NsyTyWeak(p_type(var p))
+    if accept_kw(var p, NsyKwDyn)
+        return NsyTyDyn(p_type(var p))
+    if accept_pu(var p, NsyPuStar)
+        let is_const = accept_kw(var p, NsyKwConst)
+        return NsyTyPtr(p_type(var p), is_const)
+    if at_pu(p, NsyPuLBracket)
+        return list_type(var p)
+    if at_pu(p, NsyPuLParen)
+        return paren_type(var p)
+    if at_kw(p, NsyKwFn)
+        return fn_type(var p)
+    if is_ident(p, p.i)
+        if family_head(p, p.i)
+            return family_type(var p)
+        return named_type(var p)
+    fail(var p, NsyPfExpected("a type"))
+    NsyTyError
+
+fn list_type(var p: P) -> NsyTypeKind
+    advance(var p)
+    let elem = p_type(var p)
+    var out = NsyTyList(elem)
+    if accept_pu(var p, NsyPuSemi)
+        out = NsyTyArray(elem, expect_int(var p))
+    expect_close(var p, NsyPuLBracket, NsyPuRBracket)
+    out
+
+fn paren_type(var p: P) -> NsyTypeKind
+    advance(var p)
+    if accept_pu(var p, NsyPuRParen)
+        return NsyTyTuple([])
+    let first = p_type(var p)
+    if at_pu(p, NsyPuComma)
+        var parts: [NsyType] = [first]
+        while accept_pu(var p, NsyPuComma) and not at_pu(p, NsyPuRParen)
+            list.push(parts, p_type(var p))
+        expect_close(var p, NsyPuLParen, NsyPuRParen)
+        return NsyTyTuple(parts)
+    expect_close(var p, NsyPuLParen, NsyPuRParen)
+    NsyTyParen(first)
+
+fn fn_type(var p: P) -> NsyTypeKind
+    advance(var p)
+    expect_pu(var p, NsyPuLParen)
+    var params: [NsyType] = []
+    if not at_pu(p, NsyPuRParen)
+        list.push(params, p_type(var p))
+        while accept_pu(var p, NsyPuComma) and not at_pu(p, NsyPuRParen)
+            list.push(params, p_type(var p))
+    expect_close(var p, NsyPuLParen, NsyPuRParen)
+    expect_pu(var p, NsyPuArrow)
+    let ret = p_type(var p)
+    NsyTyFn(params, ret, parse_effects(var p))
+
+// A heapless family head: `Vec`, `Deque`, `Map` or `String` with the
+// bracket touching the name.
+fn family_head(p: P, j: Int) -> Bool
+    if not is_pu(p, j + 1, NsyPuLBracket)
+        return false
+    if tok_at(p, j + 1).span.start != tok_at(p, j).span.stop
+        return false
+    let w = text_at(p, j)
+    w == "Vec" or w == "Deque" or w == "Map" or w == "String"
+
+fn family_type(var p: P) -> NsyTypeKind
+    let head = text_at(p, p.i)
+    advance(var p)
+    advance(var p)
+    var args: [NsyType] = []
+    if head != "String"
+        list.push(args, p_type(var p))
+        if head == "Map"
+            expect_pu(var p, NsyPuComma)
+            list.push(args, p_type(var p))
+        expect_pu(var p, NsyPuSemi)
+    let cap = p_expr(var p)
+    expect_close(var p, NsyPuLBracket, NsyPuRBracket)
+    NsyTyFamily(head, args, cap)
+
+fn named_type(var p: P) -> NsyTypeKind
+    let name = expect_path(var p)
+    if accept_pu(var p, NsyPuLt)
+        return NsyTyGeneric(name, type_args(var p))
+    NsyTyName(name)
+
+// The arguments of a generic, from just after its `<` to its `>`.
+fn type_args(var p: P) -> [NsyType]
+    var args: [NsyType] = [p_type(var p)]
+    while p.gt_owed == 0 and accept_pu(var p, NsyPuComma)
+        list.push(args, p_type(var p))
+    close_angle(var p)
+    args
+
+// The `>` that closes a generic.  `>>` and `>>>` close several at once:
+// the token is consumed by the innermost, which leaves the others a
+// credit.
+fn close_angle(var p: P)
+    if p.gt_owed > 0
+        p.gt_owed = p.gt_owed - 1
+    else if accept_pu(var p, NsyPuGt)
+        pass
+    else if accept_pu(var p, NsyPuShr)
+        p.gt_owed = 1
+    else if accept_pu(var p, NsyPuShr3)
+        p.gt_owed = 2
+    else
+        fail(var p, NsyPfExpected("`>`"))
+
+// An effect clause, if one is written: `[io, net]` or `[]`.
+fn parse_effects(var p: P) -> NsyEffects
+    if not at_pu(p, NsyPuLBracket)
+        return NsyEffects { labels: [], written: false, span: NsySpan { start: p.last, stop: p.last } }
+    let i0 = p.i
+    advance(var p)
+    var labels: [NsyEffectLabel] = []
+    if not at_pu(p, NsyPuRBracket)
+        list.push(labels, effect_one(var p))
+        while accept_pu(var p, NsyPuComma) and not at_pu(p, NsyPuRBracket)
+            list.push(labels, effect_one(var p))
+    expect_close(var p, NsyPuLBracket, NsyPuRBracket)
+    NsyEffects { labels: labels, written: true, span: span_from(p, i0) }
+
+fn effect_one(var p: P) -> NsyEffectLabel
+    if accept_kw(var p, NsyKwAsync)
+        return NsyEffAsync
+    let w = expect_ident(var p)
+    nsyast.effect_of(w) ?? NsyEffPoly(w)
+
+// ── patterns ────────────────────────────────────────────────────────
+
+fn is_upper_first(s: Str) -> Bool
+    let b = str.byte_at_or(s, 0, 0)
+    b >= 'A' and b <= 'Z'
+
+fn mk_pat(kind: NsyPatKind, sp: NsySpan) -> NsyPat
+    NsyPat { kind: kind, span: sp }
+
+// `a | b | c`: the pattern of a match arm, an `if let` and a `let … else`.
+fn parse_or_pattern(var p: P) -> NsyPat
+    let i0 = p.i
+    let first = parse_pattern(var p)
+    if not at_pu(p, NsyPuPipeChar)
+        return first
+    var parts: [NsyPat] = [first]
+    while accept_pu(var p, NsyPuPipeChar)
+        list.push(parts, parse_pattern(var p))
+    mk_pat(NsyPaOr(parts), span_from(p, i0))
+
+fn parse_pattern(var p: P) -> NsyPat
+    let i0 = p.i
+    var pat = pattern_base(var p)
+    while accept_kw(var p, NsyKwAs)
+        let name = expect_ident(var p)
+        pat = mk_pat(NsyPaAs(pat, name), span_from(p, i0))
+    pat
+
+fn pattern_list(var p: P, close: NsyPunct) -> [NsyPat]
+    var out: [NsyPat] = []
+    if not at_pu(p, close)
+        list.push(out, parse_pattern(var p))
+        while accept_pu(var p, NsyPuComma) and not at_pu(p, close)
+            list.push(out, parse_pattern(var p))
+    out
+
+fn pattern_base(var p: P) -> NsyPat
+    let i0 = p.i
+    if accept_kw(var p, NsyKwUnderscore)
+        return mk_pat(NsyPaWild, span_from(p, i0))
+    if at_pu(p, NsyPuMinus)
+        advance(var p)
+        return signed_literal_pattern(var p, i0)
+    if is_int(p, p.i)
+        return int_pattern(var p, i0, false)
+    match lit_kind(p, p.i)
+        Some(k) =>
+            return mk_pat(NsyPaLit(take_lit(var p, k), false), span_from(p, i0))
+        None    =>
+            pass
+    if is_str(p, p.i)
+        fail(var p, NsyPfExpected("a string without interpolation"))
+        advance(var p)
+        return mk_pat(NsyPaError, span_from(p, i0))
+    if is_ident(p, p.i)
+        return ident_pattern(var p, i0)
+    if at_pu(p, NsyPuLParen)
+        return tuple_pattern(var p, i0)
+    if at_pu(p, NsyPuLBracket)
+        return list_pattern(var p, i0)
+    fail(var p, NsyPfExpected("a pattern"))
+    mk_pat(NsyPaError, here_span(p))
+
+// After a `-`: a negative literal, which may begin a range.
+fn signed_literal_pattern(var p: P, i0: Int) -> NsyPat
+    if is_int(p, p.i)
+        return int_pattern(var p, i0, true)
+    match lit_kind(p, p.i)
+        Some(k) =>
+            return mk_pat(NsyPaLit(take_lit(var p, k), true), span_from(p, i0))
+        None    =>
+            pass
+    fail(var p, NsyPfExpected("a number"))
+    mk_pat(NsyPaError, here_span(p))
+
+// An integer literal, alone or as the low end of a range.
+fn int_pattern(var p: P, i0: Int, neg: Bool) -> NsyPat
+    let low = expect_int(var p)
+    let inclusive = at_pu(p, NsyPuDotDotEq)
+    if inclusive or at_pu(p, NsyPuDotDot)
+        advance(var p)
+        var high_neg = false
+        if accept_pu(var p, NsyPuMinus)
+            high_neg = true
+        let high = expect_int(var p)
+        return mk_pat(NsyPaRange(low, neg, high, high_neg, inclusive), span_from(p, i0))
+    mk_pat(NsyPaLit(low, neg), span_from(p, i0))
+
+fn ident_pattern(var p: P, i0: Int) -> NsyPat
+    var name = expect_ident(var p)
+    var qualified = false
+    if at_pu(p, NsyPuDot) and is_ident(p, p.i + 1)
+        advance(var p)
+        name = name + "." + expect_ident(var p)
+        qualified = true
+    if at_pu(p, NsyPuLParen)
+        advance(var p)
+        let args = pattern_list(var p, NsyPuRParen)
+        expect_close(var p, NsyPuLParen, NsyPuRParen)
+        return mk_pat(NsyPaEnum(name, args, true), span_from(p, i0))
+    if at_pu(p, NsyPuLBrace) and not qualified
+        return struct_pattern(var p, i0, name)
+    if qualified or is_upper_first(name)
+        return mk_pat(NsyPaEnum(name, [], false), span_from(p, i0))
+    mk_pat(NsyPaVar(name), span_from(p, i0))
+
+fn struct_pattern(var p: P, i0: Int, name: Str) -> NsyPat
+    advance(var p)
+    var fields: [NsyFieldPat] = []
+    var rest = false
+    while not at_pu(p, NsyPuRBrace) and not at_end(p)
+        if accept_pu(var p, NsyPuDotDot)
+            rest = true
+        else
+            let f0 = p.i
+            let fname = expect_ident(var p)
+            var sub: ?NsyPat = None
+            if accept_pu(var p, NsyPuColon)
+                sub = Some(parse_pattern(var p))
+            list.push(fields, NsyFieldPat { name: fname, pat: sub, span: span_from(p, f0) })
+        if not accept_pu(var p, NsyPuComma)
+            break
+    expect_close(var p, NsyPuLBrace, NsyPuRBrace)
+    mk_pat(NsyPaStruct(name, fields, rest), span_from(p, i0))
+
+fn tuple_pattern(var p: P, i0: Int) -> NsyPat
+    advance(var p)
+    if accept_pu(var p, NsyPuRParen)
+        let unit = NsyLit { kind: NsyLitUnit, span: span_from(p, i0) }
+        return mk_pat(NsyPaLit(unit, false), span_from(p, i0))
+    let parts = pattern_list(var p, NsyPuRParen)
+    expect_close(var p, NsyPuLParen, NsyPuRParen)
+    mk_pat(NsyPaTuple(parts), span_from(p, i0))
+
+// `[a, b]`, `[]`, and the cons form `[a, b, ...rest]`.
+fn list_pattern(var p: P, i0: Int) -> NsyPat
+    advance(var p)
+    var heads: [NsyPat] = []
+    while not at_pu(p, NsyPuRBracket) and not at_pu(p, NsyPuDotDotDot) and not at_end(p)
+        list.push(heads, parse_pattern(var p))
+        if not accept_pu(var p, NsyPuComma)
+            break
+    if accept_pu(var p, NsyPuDotDotDot)
+        var rest = ""
+        if at_kw(p, NsyKwUnderscore)
+            advance(var p)
+            rest = "_"
+        else if is_ident(p, p.i)
+            rest = expect_ident(var p)
+        expect_close(var p, NsyPuLBracket, NsyPuRBracket)
+        return mk_pat(NsyPaCons(heads, rest), span_from(p, i0))
+    expect_close(var p, NsyPuLBracket, NsyPuRBracket)
+    mk_pat(NsyPaList(heads), span_from(p, i0))
+
+// ── expressions ─────────────────────────────────────────────────────
+
+fn mk_ex(kind: NsyExprKind, sp: NsySpan) -> NsyExpr
+    NsyExpr { kind: kind, span: sp }
+
+fn err_expr(p: P) -> NsyExpr
+    mk_ex(NsyExError, here_span(p))
+
+// Index one past the bracket that closes the one opening at `from`, or
+// -1.  Stands in for the item set that tells `(a, b) => e` from `(a, b)`.
+fn group_end(p: P, from: Int) -> Int
+    let n = list.len(p.toks)
+    var depth = 0
+    var j = from
+    while j < n
+        match tok_at(p, j).kind
+            NsyTkPunct(pu) =>
+                if nsytoken.punct_opens(pu) != None
+                    depth = depth + 1
+                else if nsytoken.punct_closes(pu)
+                    depth = depth - 1
+                    if depth == 0
+                        return j + 1
+            _              =>
+                pass
+        j = j + 1
+    0 - 1
+
+// The loosest expression: lambdas, the one-line conditional, and then
+// the operator cascade.
+fn p_expr(var p: P) -> NsyExpr
+    let i0 = p.i
+    if at_kw(p, NsyKwIf)
+        return parse_if_expr(var p)
+    if (is_ident(p, p.i) or at_kw(p, NsyKwUnderscore)) and is_pu(p, p.i + 1, NsyPuFatArrow)
+        let one = expect_binder(var p)
+        return lambda_rest(var p, i0, [one], false)
+    if at_pu(p, NsyPuLParen)
+        let after = group_end(p, p.i)
+        if after > 0 and is_pu(p, after, NsyPuFatArrow)
+            return paren_lambda(var p, i0)
+    parse_pipe(var p)
+
+fn paren_lambda(var p: P, i0: Int) -> NsyExpr
+    advance(var p)
+    var params: [Str] = []
+    while not at_pu(p, NsyPuRParen) and not at_end(p)
+        list.push(params, expect_binder(var p))
+        if not accept_pu(var p, NsyPuComma)
+            break
+    expect_close(var p, NsyPuLParen, NsyPuRParen)
+    lambda_rest(var p, i0, params, true)
+
+fn lambda_rest(var p: P, i0: Int, params: [Str], parens: Bool) -> NsyExpr
+    expect_pu(var p, NsyPuFatArrow)
+    var body = NsyLbExpr(err_expr(p))
+    if is_newline(p, p.i)
+        body = NsyLbBlock(parse_block(var p))
+    else
+        body = NsyLbExpr(p_expr(var p))
+    let sp = span_from(p, i0)
+    mk_ex(NsyExLambda(NsyLambda { params: params, parens: parens, body: body, span: sp }), sp)
+
+// Is this the outermost shape of an expression that ends on its own
+// dedent and so takes no newline after it?
+fn ends_with_block(e: NsyExpr) -> Bool
+    match e.kind
+        NsyExIf(n)     => true
+        NsyExMatch(n)  => true
+        NsyExLoop(b)   => true
+        NsyExLambda(l) => lambda_is_block(l)
+        _              => false
+
+fn lambda_is_block(l: NsyLambda) -> Bool
+    match l.body
+        NsyLbBlock(b) => true
+        NsyLbExpr(v)  => false
+
+fn parse_pipe(var p: P) -> NsyExpr
+    let i0 = p.i
+    var acc = parse_null(var p)
+    while accept_pu(var p, NsyPuPipe)
+        let r = parse_null(var p)
+        acc = mk_ex(NsyExPipe(acc, r), span_from(p, i0))
+    acc
+
+fn parse_null(var p: P) -> NsyExpr
+    let i0 = p.i
+    var acc = parse_or(var p)
+    while accept_pu(var p, NsyPuNullCoal)
+        let r = parse_or(var p)
+        acc = mk_ex(NsyExNullCoalesce(acc, r), span_from(p, i0))
+    acc
+
+fn parse_or(var p: P) -> NsyExpr
+    let i0 = p.i
+    var acc = parse_and(var p)
+    while accept_kw(var p, NsyKwOr)
+        let r = parse_and(var p)
+        acc = mk_ex(NsyExBinop(NsyBinOr, acc, r), span_from(p, i0))
+    acc
+
+fn parse_and(var p: P) -> NsyExpr
+    let i0 = p.i
+    var acc = parse_not(var p)
+    while accept_kw(var p, NsyKwAnd)
+        let r = parse_not(var p)
+        acc = mk_ex(NsyExBinop(NsyBinAnd, acc, r), span_from(p, i0))
+    acc
+
+// `not e` and `!e`: one operator, at a level between `and` and the
+// comparisons, so the operand of `not` is a whole comparison.
+fn parse_not(var p: P) -> NsyExpr
+    let i0 = p.i
+    if accept_kw(var p, NsyKwNot) or accept_pu(var p, NsyPuBang)
+        let operand = parse_not(var p)
+        return mk_ex(NsyExUnop(NsyUnNot, operand), span_from(p, i0))
+    parse_cmp(var p)
+
+fn cmp_op(p: P) -> ?NsyBinOp
+    match tok_at(p, p.i).kind
+        NsyTkPunct(pu) => cmp_op_of(pu)
+        _              => None
+
+fn cmp_op_of(pu: NsyPunct) -> ?NsyBinOp
+    match pu
+        NsyPuEqEq => Some(NsyBinEq)
+        NsyPuNeq  => Some(NsyBinNe)
+        NsyPuLt   => Some(NsyBinLt)
+        NsyPuGt   => Some(NsyBinGt)
+        NsyPuLeq  => Some(NsyBinLe)
+        NsyPuGeq  => Some(NsyBinGe)
+        _         => None
+
+// A comparison is not associative: `a < b < c` is a fault.
+fn parse_cmp(var p: P) -> NsyExpr
+    let i0 = p.i
+    let l = parse_range(var p)
+    match cmp_op(p)
+        Some(op) =>
+            advance(var p)
+            let r = parse_range(var p)
+            return mk_ex(NsyExBinop(op, l, r), span_from(p, i0))
+        None     =>
+            l
+
+fn parse_range(var p: P) -> NsyExpr
+    let i0 = p.i
+    let l = parse_bor(var p)
+    if at_pu(p, NsyPuDotDot) or at_pu(p, NsyPuDotDotEq)
+        var op = NsyBinRange
+        if at_pu(p, NsyPuDotDotEq)
+            op = NsyBinRangeInc
+        advance(var p)
+        let r = parse_bor(var p)
+        return mk_ex(NsyExBinop(op, l, r), span_from(p, i0))
+    l
+
+fn parse_bor(var p: P) -> NsyExpr
+    let i0 = p.i
+    var acc = parse_bxor(var p)
+    while accept_pu(var p, NsyPuPipeChar)
+        let r = parse_bxor(var p)
+        acc = mk_ex(NsyExBinop(NsyBinBOr, acc, r), span_from(p, i0))
+    acc
+
+fn parse_bxor(var p: P) -> NsyExpr
+    let i0 = p.i
+    var acc = parse_band(var p)
+    while accept_pu(var p, NsyPuCaret)
+        let r = parse_band(var p)
+        acc = mk_ex(NsyExBinop(NsyBinBXor, acc, r), span_from(p, i0))
+    acc
+
+fn parse_band(var p: P) -> NsyExpr
+    let i0 = p.i
+    var acc = parse_shift(var p)
+    while accept_pu(var p, NsyPuAmp)
+        let r = parse_shift(var p)
+        acc = mk_ex(NsyExBinop(NsyBinBAnd, acc, r), span_from(p, i0))
+    acc
+
+fn shift_op(p: P) -> ?NsyBinOp
+    if at_pu(p, NsyPuShl)
+        return Some(NsyBinShl)
+    if at_pu(p, NsyPuShr)
+        return Some(NsyBinShr)
+    if at_pu(p, NsyPuShr3)
+        return Some(NsyBinShrLogical)
+    None
+
+fn parse_shift(var p: P) -> NsyExpr
+    let i0 = p.i
+    var acc = parse_add(var p)
+    var going = true
+    while going
+        match shift_op(p)
+            Some(op) =>
+                advance(var p)
+                let r = parse_add(var p)
+                acc = mk_ex(NsyExBinop(op, acc, r), span_from(p, i0))
+            None     =>
+                going = false
+    acc
+
+fn parse_add(var p: P) -> NsyExpr
+    let i0 = p.i
+    var acc = parse_mul(var p)
+    while at_pu(p, NsyPuPlus) or at_pu(p, NsyPuMinus)
+        var op = NsyBinAdd
+        if at_pu(p, NsyPuMinus)
+            op = NsyBinSub
+        advance(var p)
+        let r = parse_mul(var p)
+        acc = mk_ex(NsyExBinop(op, acc, r), span_from(p, i0))
+    acc
+
+fn mul_op(p: P) -> ?NsyBinOp
+    if at_pu(p, NsyPuStar)
+        return Some(NsyBinMul)
+    if at_pu(p, NsyPuSlash)
+        return Some(NsyBinDiv)
+    if at_pu(p, NsyPuPercent)
+        return Some(NsyBinMod)
+    None
+
+fn parse_mul(var p: P) -> NsyExpr
+    let i0 = p.i
+    var acc = parse_unary(var p)
+    var going = true
+    while going
+        match mul_op(p)
+            Some(op) =>
+                advance(var p)
+                let r = parse_unary(var p)
+                acc = mk_ex(NsyExBinop(op, acc, r), span_from(p, i0))
+            None     =>
+                going = false
+    acc
+
+fn unary_op(p: P) -> ?NsyUnOp
+    if at_pu(p, NsyPuMinus)
+        return Some(NsyUnNeg)
+    if at_pu(p, NsyPuStar)
+        return Some(NsyUnDeref)
+    if at_pu(p, NsyPuTilde)
+        return Some(NsyUnBNot)
+    None
+
+fn parse_unary(var p: P) -> NsyExpr
+    let i0 = p.i
+    if accept_kw(var p, NsyKwAwait)
+        let inner = parse_unary(var p)
+        return mk_ex(NsyExAwait(inner), span_from(p, i0))
+    match unary_op(p)
+        Some(op) =>
+            advance(var p)
+            let operand = parse_unary(var p)
+            return mk_ex(NsyExUnop(op, operand), span_from(p, i0))
+        None     =>
+            parse_cast(var p)
+
+fn parse_cast(var p: P) -> NsyExpr
+    let i0 = p.i
+    var acc = parse_postfix(var p)
+    while accept_kw(var p, NsyKwAs)
+        let ty = p_type(var p)
+        acc = mk_ex(NsyExCast(acc, ty), span_from(p, i0))
+    acc
+
+fn parse_postfix(var p: P) -> NsyExpr
+    let i0 = p.i
+    var acc = parse_primary(var p)
+    var going = true
+    while going
+        if accept_pu(var p, NsyPuBang)
+            acc = mk_ex(NsyExBang(acc), span_from(p, i0))
+        else if at_pu(p, NsyPuDot)
+            advance(var p)
+            acc = mk_ex(NsyExField(acc, member_name(var p)), span_from(p, i0))
+        else if accept_pu(var p, NsyPuSafeDot)
+            acc = mk_ex(NsyExSafeField(acc, expect_ident(var p)), span_from(p, i0))
+        else if accept_pu(var p, NsyPuLBracket)
+            acc = subscript(var p, i0, acc)
+        else if accept_pu(var p, NsyPuLParen)
+            let args = call_args(var p)
+            expect_close(var p, NsyPuLParen, NsyPuRParen)
+            acc = mk_ex(NsyExCall(acc, args), span_from(p, i0))
+        else
+            going = false
+    acc
+
+// The name after a `.`: an identifier, or the position in a tuple.
+fn member_name(var p: P) -> Str
+    if is_int(p, p.i)
+        let s = text_at(p, p.i)
+        advance(var p)
+        return s
+    expect_ident(var p)
+
+// After `[`: an index or a slice with every part optional.
+fn subscript(var p: P, i0: Int, recv: NsyExpr) -> NsyExpr
+    var lo: ?NsyExpr = None
+    if not at_pu(p, NsyPuColon)
+        let first = p_expr(var p)
+        if not at_pu(p, NsyPuColon)
+            expect_close(var p, NsyPuLBracket, NsyPuRBracket)
+            return mk_ex(NsyExIndex(recv, first), span_from(p, i0))
+        lo = Some(first)
+    advance(var p)
+    var hi: ?NsyExpr = None
+    if not at_pu(p, NsyPuRBracket) and not at_pu(p, NsyPuColon)
+        hi = Some(p_expr(var p))
+    var step: ?NsyExpr = None
+    if accept_pu(var p, NsyPuColon)
+        if not at_pu(p, NsyPuRBracket)
+            step = Some(p_expr(var p))
+    expect_close(var p, NsyPuLBracket, NsyPuRBracket)
+    mk_ex(NsyExSlice(recv, lo, hi, step), span_from(p, i0))
+
+fn call_args(var p: P) -> [NsyCallArg]
+    var args: [NsyCallArg] = []
+    while not at_pu(p, NsyPuRParen) and not at_end(p)
+        list.push(args, call_arg(var p))
+        if not accept_pu(var p, NsyPuComma)
+            break
+    args
+
+// One argument: `v`, `label: v`, `var v`, `label: var v`, and a block
+// `match` in any of those places.
+fn call_arg(var p: P) -> NsyCallArg
+    let i0 = p.i
+    var label: ?Str = None
+    if is_ident(p, p.i) and is_pu(p, p.i + 1, NsyPuColon)
+        label = Some(expect_ident(var p))
+        advance(var p)
+    let is_var = accept_kw(var p, NsyKwVar)
+    var value = err_expr(p)
+    if at_kw(p, NsyKwMatch)
+        value = parse_match(var p)
+    else
+        value = p_expr(var p)
+    NsyCallArg { label: label, is_var: is_var, value: value, span: span_from(p, i0) }
+
+fn parse_primary(var p: P) -> NsyExpr
+    let i0 = p.i
+    match tok_at(p, p.i).kind
+        NsyTkStr(form, segs) =>
+            if str_has_hole(segs)
+                return interp_expr(var p, i0, form, segs)
+        _                    =>
+            pass
+    match lit_kind(p, p.i)
+        Some(k) =>
+            let l = take_lit(var p, k)
+            return mk_ex(NsyExLit(l), l.span)
+        None    =>
+            pass
+    if is_ident(p, p.i)
+        return ident_expr(var p, i0)
+    if at_kw(p, NsyKwSelf) or at_kw(p, NsyKwBsp)
+        let name = text_at(p, p.i)
+        advance(var p)
+        return mk_ex(NsyExVar(name), span_from(p, i0))
+    if at_pu(p, NsyPuLParen)
+        return paren_expr(var p, i0)
+    if at_pu(p, NsyPuLBracket)
+        return list_expr(var p, i0)
+    fail(var p, NsyPfExpected("an expression"))
+    err_expr(p)
+
+fn ident_expr(var p: P, i0: Int) -> NsyExpr
+    var name = expect_ident(var p)
+    if at_pu(p, NsyPuLBrace)
+        return struct_literal(var p, i0, name)
+    if at_pu(p, NsyPuDot) and is_ident(p, p.i + 1) and is_pu(p, p.i + 2, NsyPuLBrace)
+        advance(var p)
+        name = name + "." + expect_ident(var p)
+        return struct_literal(var p, i0, name)
+    mk_ex(NsyExVar(name), span_from(p, i0))
+
+fn struct_literal(var p: P, i0: Int, name: Str) -> NsyExpr
+    advance(var p)
+    var fields: [NsyFieldInit] = []
+    while not at_pu(p, NsyPuRBrace) and not at_end(p)
+        let f0 = p.i
+        let fname = expect_ident(var p)
+        expect_pu(var p, NsyPuColon)
+        let value = p_expr(var p)
+        list.push(fields, NsyFieldInit { name: fname, value: value, span: span_from(p, f0) })
+        if not accept_pu(var p, NsyPuComma)
+            break
+    expect_close(var p, NsyPuLBrace, NsyPuRBrace)
+    mk_ex(NsyExStruct(name, fields), span_from(p, i0))
+
+// `()`, `(e)` and `(a, b)`.
+fn paren_expr(var p: P, i0: Int) -> NsyExpr
+    advance(var p)
+    if accept_pu(var p, NsyPuRParen)
+        let sp = span_from(p, i0)
+        return mk_ex(NsyExLit(NsyLit { kind: NsyLitUnit, span: sp }), sp)
+    let first = p_expr(var p)
+    if not at_pu(p, NsyPuComma)
+        expect_close(var p, NsyPuLParen, NsyPuRParen)
+        return mk_ex(NsyExParen(first), span_from(p, i0))
+    var parts: [NsyExpr] = [first]
+    while accept_pu(var p, NsyPuComma) and not at_pu(p, NsyPuRParen)
+        list.push(parts, p_expr(var p))
+    expect_close(var p, NsyPuLParen, NsyPuRParen)
+    mk_ex(NsyExTuple(parts), span_from(p, i0))
+
+// `[]`, `[a, b]`, `[a, ...b]` and the comprehension `[e for x in xs]`.
+fn list_expr(var p: P, i0: Int) -> NsyExpr
+    advance(var p)
+    var parts: [NsyExpr] = []
+    while not at_pu(p, NsyPuRBracket) and not at_end(p)
+        let e0 = p.i
+        if accept_pu(var p, NsyPuDotDotDot)
+            let inner = p_expr(var p)
+            list.push(parts, mk_ex(NsyExSplice(inner), span_from(p, e0)))
+        else
+            let e = p_expr(var p)
+            if list.len(parts) == 0 and at_kw(p, NsyKwFor)
+                return list_comp(var p, i0, e)
+            list.push(parts, e)
+        if not accept_pu(var p, NsyPuComma)
+            break
+    expect_close(var p, NsyPuLBracket, NsyPuRBracket)
+    mk_ex(NsyExList(parts), span_from(p, i0))
+
+fn list_comp(var p: P, i0: Int, elem: NsyExpr) -> NsyExpr
+    advance(var p)
+    let binder = parse_pattern(var p)
+    expect_kw(var p, NsyKwIn)
+    let source = p_expr(var p)
+    var filter: ?NsyExpr = None
+    if accept_kw(var p, NsyKwIf)
+        filter = Some(parse_pipe(var p))
+    expect_close(var p, NsyPuLBracket, NsyPuRBracket)
+    let sp = span_from(p, i0)
+    mk_ex(NsyExListComp(NsyListComp { elem: elem, binder: binder, source: source, filter: filter, span: sp }),
+        sp)
+
+// ── string interpolation ────────────────────────────────────────────
+
+fn interp_expr(var p: P, i0: Int, form: NsyStrForm, segs: [NsyStrSeg]) -> NsyExpr
+    advance(var p)
+    var parts: [NsyInterpPart] = []
+    for seg in segs
+        match seg
+            NsySegLit(sp)       =>
+                list.push(parts, NsyIpLit(unescaped(p, sp), sp))
+            NsySegHole(sp, hts) =>
+                list.push(parts, hole_part(var p, sp, hts))
+    mk_ex(NsyExInterp(parts, form), span_from(p, i0))
+
+// The value of a literal run: its escapes applied.
+fn unescaped(p: P, sp: NsySpan) -> Str
+    let buf = str.builder_new()
+    let fault = nsytoken.unescape_into(buf, p.src, sp)
+    let out = str.builder_to_str(buf)
+    str.builder_drop(buf)
+    out
+
+// The index of the first `:` outside any bracket in a hole's tokens: the
+// start of the format spec.  -1 when there is none.
+fn colon_in(toks: [NsyToken]) -> Int
+    var depth = 0
+    var j = 0
+    while j < list.len(toks)
+        match toks[j].kind
+            NsyTkPunct(pu) =>
+                if nsytoken.punct_opens(pu) != None
+                    depth = depth + 1
+                else if nsytoken.punct_closes(pu)
+                    depth = depth - 1
+                else if pu == NsyPuColon and depth == 0
+                    return j
+            _              =>
+                pass
+        j = j + 1
+    0 - 1
+
+// A hole's tokens parsed as an expression.  `a, b` is a tuple, as in
+// the compiler; what follows a top-level `:` is the format spec.
+fn hole_part(var p: P, sp: NsySpan, hts: [NsyToken]) -> NsyInterpPart
+    let toks = nsytoken.without_trivia(hts)
+    let cut = colon_in(toks)
+    var body = toks[:]
+    var format: ?Str = None
+    if cut >= 0
+        body = toks[0:cut]
+        format = Some(nsytoken.slice(p.src, NsySpan { start: toks[cut].span.stop, stop: sp.stop }))
+    var q = new_parser(p.src, body)
+    let i0 = q.i
+    var e = p_expr(var q)
+    if at_pu(q, NsyPuComma)
+        var parts: [NsyExpr] = [e]
+        while accept_pu(var q, NsyPuComma) and not is_eof(q, q.i)
+            list.push(parts, p_expr(var q))
+        e = mk_ex(NsyExTuple(parts), span_from(q, i0))
+    if not is_eof(q, q.i)
+        fail(var q, NsyPfExpected("the end of the interpolation"))
+    for f in q.faults
+        list.push(p.faults, f)
+    if q.broken
+        p.broken = true
+    NsyIpExpr(e, format, sp)
+
+// ── blocks, `if` and `match` ────────────────────────────────────────
+
+// `NEWLINE INDENT stmts DEDENT`: the shape every block body has.
+fn parse_block(var p: P) -> [NsyStmt]
+    var out: [NsyStmt] = []
+    if not is_newline(p, p.i) or not is_indent(p, p.i + 1)
+        fail(var p, NsyPfMissingBody)
+        return out
+    advance(var p)
+    advance(var p)
+    while not at_end(p)
+        list.push(out, parse_stmt_r(var p))
+    accept_dedent(var p)
+    out
+
+fn accept_dedent(var p: P)
+    if is_dedent(p, p.i)
+        advance(var p)
+
+// Does this expression end on its own dedent, or does a newline follow?
+fn end_stmt(var p: P, e: NsyExpr)
+    if not ends_with_block(e)
+        expect_newline(var p)
+
+// What an `if` tests: an expression, or `let`/`var` binding a pattern.
+fn parse_cond(var p: P, allow_bind: Bool) -> NsyCondition
+    if allow_bind and (at_kw(p, NsyKwLet) or at_kw(p, NsyKwVar))
+        let is_var = at_kw(p, NsyKwVar)
+        advance(var p)
+        let pat = parse_or_pattern(var p)
+        expect_pu(var p, NsyPuAssign)
+        return NsyCondBind(is_var, pat, p_expr(var p))
+    NsyCondExpr(parse_pipe(var p))
+
+// `if` in expression or statement position: the one-line form when
+// `then` follows the condition, the block form when a newline does.
+fn parse_if_expr(var p: P) -> NsyExpr
+    let i0 = p.i
+    advance(var p)
+    let cond = parse_cond(var p, true)
+    match cond
+        NsyCondExpr(c)               =>
+            if accept_kw(var p, NsyKwThen)
+                return ternary_rest(var p, i0, c)
+        NsyCondBind(v, pat, subject) =>
+            pass
+    block_if_rest(var p, i0, cond)
+
+fn ternary_rest(var p: P, i0: Int, cond: NsyExpr) -> NsyExpr
+    let then_value = parse_pipe(var p)
+    var elifs: [NsyTernaryArm] = []
+    while at_kw(p, NsyKwElif)
+        let a0 = p.i
+        advance(var p)
+        let c = parse_pipe(var p)
+        expect_kw(var p, NsyKwThen)
+        let v = parse_pipe(var p)
+        list.push(elifs, NsyTernaryArm { cond: c, value: v, span: span_from(p, a0) })
+    expect_kw(var p, NsyKwElse)
+    let else_value = p_expr(var p)
+    let sp = span_from(p, i0)
+    mk_ex(NsyExTernary(NsyTernary { cond: cond, then_value: then_value, elifs: elifs,
+                                    else_value: else_value, span: sp }),
+                                    sp)
+
+fn block_if_rest(var p: P, i0: Int, cond: NsyCondition) -> NsyExpr
+    let then_body = parse_block(var p)
+    var branches: [NsyBranch] = []
+    var going = true
+    while going and not at_end(p)
+        let b0 = p.i
+        if accept_kw(var p, NsyKwElif)
+            let c = parse_cond(var p, false)
+            let body = parse_block(var p)
+            list.push(branches,
+                NsyBranch { cond: Some(c), elif_word: true, body: body, span: span_from(p, b0) })
+        else if at_kw(p, NsyKwElse) and is_kw(p, p.i + 1, NsyKwIf)
+            advance(var p)
+            advance(var p)
+            let c = parse_cond(var p, true)
+            let body = parse_block(var p)
+            list.push(branches,
+                NsyBranch { cond: Some(c), elif_word: false, body: body, span: span_from(p, b0) })
+        else if at_kw(p, NsyKwElse) and is_newline(p, p.i + 1) and is_kw(p, p.i + 2, NsyKwIf)
+            advance(var p)
+            advance(var p)
+            advance(var p)
+            let c = parse_cond(var p, false)
+            let body = parse_block(var p)
+            list.push(branches,
+                NsyBranch { cond: Some(c), elif_word: false, body: body, span: span_from(p, b0) })
+        else if accept_kw(var p, NsyKwElse)
+            let body = parse_block(var p)
+            list.push(branches,
+                NsyBranch { cond: None, elif_word: false, body: body, span: span_from(p, b0) })
+            going = false
+        else
+            going = false
+    let sp = span_from(p, i0)
+    mk_ex(NsyExIf(NsyIf { cond: cond, then_body: then_body, branches: branches, span: sp }), sp)
+
+fn parse_loop(var p: P) -> NsyExpr
+    let i0 = p.i
+    advance(var p)
+    let body = parse_block(var p)
+    mk_ex(NsyExLoop(body), span_from(p, i0))
+
+// `match subject` and its indented arms.
+fn parse_match(var p: P) -> NsyExpr
+    let i0 = p.i
+    advance(var p)
+    let subject = p_expr(var p)
+    var arms: [NsyMatchArm] = []
+    if not is_newline(p, p.i) or not is_indent(p, p.i + 1)
+        fail(var p, NsyPfMissingArms)
+    else
+        advance(var p)
+        advance(var p)
+        while not at_end(p)
+            list.push(arms, parse_arm_r(var p))
+        accept_dedent(var p)
+    let sp = span_from(p, i0)
+    mk_ex(NsyExMatch(NsyMatch { subject: subject, arms: arms, span: sp }), sp)
+
+// One arm, recovered: a broken arm is skipped to the end of its line and
+// stands as an arm with an error pattern.
+fn parse_arm_r(var p: P) -> NsyMatchArm
+    let i0 = p.i
+    let arm = parse_arm(var p)
+    if p.broken
+        let sp = recover(var p, i0)
+        return NsyMatchArm { pat: mk_pat(NsyPaError, sp), guard: None,
+                             body: NsyAbExpr(mk_ex(NsyExError, sp)), span: sp }
+    arm
+
+fn parse_arm(var p: P) -> NsyMatchArm
+    let i0 = p.i
+    let pat = parse_or_pattern(var p)
+    var guard: ?NsyExpr = None
+    if accept_kw(var p, NsyKwIf)
+        guard = Some(parse_pipe(var p))
+    expect_pu(var p, NsyPuFatArrow)
+    let body = parse_arm_body(var p)
+    NsyMatchArm { pat: pat, guard: guard, body: body, span: span_from(p, i0) }
+
+fn parse_arm_body(var p: P) -> NsyArmBody
+    if is_newline(p, p.i)
+        return NsyAbBlock(parse_block(var p))
+    if at_kw(p, NsyKwContinue)
+        let c0 = p.i
+        advance(var p)
+        expect_newline(var p)
+        return NsyAbStmt(mk_st(NsyStContinue, span_from(p, c0)))
+    if at_kw(p, NsyKwReturn) or at_kw(p, NsyKwBreak)
+        return NsyAbStmt(parse_jump(var p))
+    if at_kw(p, NsyKwMatch)
+        return NsyAbExpr(parse_match(var p))
+    let i0 = p.i
+    let e = p_expr(var p)
+    match assign_op(p)
+        Some(op) =>
+            advance(var p)
+            let rhs = p_expr(var p)
+            expect_newline(var p)
+            return NsyAbStmt(NsyStmt { kind: NsyStAssign(e, op, rhs), span: span_from(p, i0) })
+        None     =>
+            end_stmt(var p, e)
+            NsyAbExpr(e)
+
+// ── statements ──────────────────────────────────────────────────────
+
+fn assign_op(p: P) -> ?NsyAssignOp
+    match tok_at(p, p.i).kind
+        NsyTkPunct(pu) => assign_op_of(pu)
+        _              => None
+
+fn assign_op_of(pu: NsyPunct) -> ?NsyAssignOp
+    match pu
+        NsyPuAssign    => Some(NsyAsgEq)
+        NsyPuPlusEq    => Some(NsyAsgAdd)
+        NsyPuMinusEq   => Some(NsyAsgSub)
+        NsyPuStarEq    => Some(NsyAsgMul)
+        NsyPuSlashEq   => Some(NsyAsgDiv)
+        NsyPuPercentEq => Some(NsyAsgMod)
+        NsyPuAmpEq     => Some(NsyAsgBAnd)
+        NsyPuPipeEq    => Some(NsyAsgBOr)
+        NsyPuCaretEq   => Some(NsyAsgBXor)
+        NsyPuShlEq     => Some(NsyAsgShl)
+        NsyPuShrEq     => Some(NsyAsgShr)
+        NsyPuShr3Eq    => Some(NsyAsgShrLogical)
+        _              => None
+
+fn mk_st(kind: NsyStmtKind, sp: NsySpan) -> NsyStmt
+    NsyStmt { kind: kind, span: sp }
+
+// One statement, recovered: a broken one is skipped to the end of its
+// line and block and stands as an error node.
+fn parse_stmt_r(var p: P) -> NsyStmt
+    let i0 = p.i
+    let s = parse_stmt(var p)
+    if p.broken
+        return mk_st(NsyStError, recover(var p, i0))
+    s
+
+fn parse_stmt(var p: P) -> NsyStmt
+    let i0 = p.i
+    if accept_kw(var p, NsyKwPass)
+        expect_newline(var p)
+        return mk_st(NsyStPass, span_from(p, i0))
+    if accept_kw(var p, NsyKwContinue)
+        expect_newline(var p)
+        return mk_st(NsyStContinue, span_from(p, i0))
+    if at_kw(p, NsyKwReturn) or at_kw(p, NsyKwBreak)
+        return parse_jump(var p)
+    if at_kw(p, NsyKwWhile)
+        return parse_while(var p)
+    if at_kw(p, NsyKwFor)
+        return parse_for(var p)
+    if at_kw(p, NsyKwLet) or at_kw(p, NsyKwVar)
+        return parse_let(var p)
+    if at_kw(p, NsyKwSystem) or at_kw(p, NsyKwWrapping)
+        return parse_marked_block(var p)
+    if at_kw(p, NsyKwAsm)
+        return parse_asm(var p)
+    if at_kw(p, NsyKwUnsafeDischarge)
+        return parse_discharge(var p)
+    if starts_inner_decl(p)
+        let d = parse_decl(var p)
+        return mk_st(NsyStDecl(d), span_from(p, i0))
+    if is_indent(p, p.i)
+        fail(var p, NsyPfBadIndent)
+        return mk_st(NsyStError, here_span(p))
+    parse_expr_stmt(var p)
+
+// A declaration inside a body: `fn`, `struct`, `enum`, with or without
+// annotations in front.
+fn starts_inner_decl(p: P) -> Bool
+    at_kw(p, NsyKwFn) or at_kw(p, NsyKwStruct) or at_kw(p, NsyKwEnum) or at_kw(p, NsyKwAsync) or at_pu(p, NsyPuAt)
+
+// `return [e]` and `break [e]`, with the newline that ends the line.
+fn parse_jump(var p: P) -> NsyStmt
+    let i0 = p.i
+    let is_return = at_kw(p, NsyKwReturn)
+    advance(var p)
+    var value: ?NsyExpr = None
+    if is_newline(p, p.i)
+        advance(var p)
+    else
+        let e = p_expr(var p)
+        value = Some(e)
+        end_stmt(var p, e)
+    if is_return
+        return mk_st(NsyStReturn(value), span_from(p, i0))
+    mk_st(NsyStBreak(value), span_from(p, i0))
+
+fn parse_while(var p: P) -> NsyStmt
+    let i0 = p.i
+    advance(var p)
+    let cond = p_expr(var p)
+    let body = parse_block(var p)
+    mk_st(NsyStWhile(cond, body), span_from(p, i0))
+
+fn parse_for(var p: P) -> NsyStmt
+    let i0 = p.i
+    advance(var p)
+    var ty: ?NsyType = None
+    var binder = mk_pat(NsyPaWild, here_span(p))
+    if is_ident(p, p.i) and is_pu(p, p.i + 1, NsyPuColon)
+        let b0 = p.i
+        let name = expect_ident(var p)
+        binder = mk_pat(NsyPaVar(name), span_from(p, b0))
+        advance(var p)
+        ty = Some(p_type(var p))
+    else
+        binder = parse_pattern(var p)
+    expect_kw(var p, NsyKwIn)
+    let source = p_expr(var p)
+    let body = parse_block(var p)
+    mk_st(NsyStFor(binder, ty, source, body), span_from(p, i0))
+
+// The right-hand side of a binding or an assignment: a block `match`,
+// `loop` or `if` is an expression there.
+fn parse_rhs(var p: P) -> NsyExpr
+    if at_kw(p, NsyKwMatch)
+        return parse_match(var p)
+    if at_kw(p, NsyKwLoop)
+        return parse_loop(var p)
+    p_expr(var p)
+
+fn parse_expr_stmt(var p: P) -> NsyStmt
+    let i0 = p.i
+    var e = err_expr(p)
+    if at_kw(p, NsyKwMatch)
+        e = parse_match(var p)
+    else if at_kw(p, NsyKwLoop)
+        e = parse_loop(var p)
+    else
+        e = p_expr(var p)
+    match assign_op(p)
+        Some(op) =>
+            advance(var p)
+            let rhs = parse_rhs(var p)
+            end_stmt(var p, rhs)
+            return mk_st(NsyStAssign(e, op, rhs), span_from(p, i0))
+        None     =>
+            end_stmt(var p, e)
+            mk_st(NsyStExpr(e), span_from(p, i0))
+
+// Does a `let` pattern start here that is more than a name?  A variant,
+// a qualified variant, a struct or a list: only `let P = e else B` binds
+// one of those.
+fn at_refutable_pattern(p: P) -> Bool
+    if is_ident(p, p.i)
+        return is_pu(p, p.i + 1, NsyPuLParen) or is_pu(p, p.i + 1, NsyPuDot) or is_pu(p, p.i + 1, NsyPuLBrace)
+    at_pu(p, NsyPuLBracket)
+
+fn parse_let(var p: P) -> NsyStmt
+    let i0 = p.i
+    let is_var = at_kw(p, NsyKwVar)
+    advance(var p)
+    if at_pu(p, NsyPuLParen)
+        return parse_let_tuple(var p, i0, is_var)
+    if at_refutable_pattern(p)
+        let pat = parse_or_pattern(var p)
+        expect_pu(var p, NsyPuAssign)
+        let value = p_expr(var p)
+        return let_else_tail(var p, i0, is_var, pat, value)
+    let is_mut = not is_var and accept_kw(var p, NsyKwMut)
+    let n0 = p.i
+    let name = expect_binder(var p)
+    var ty: ?NsyType = None
+    if accept_pu(var p, NsyPuColon)
+        ty = Some(p_type(var p))
+    expect_pu(var p, NsyPuAssign)
+    let value = parse_rhs(var p)
+    if at_kw(p, NsyKwElse) and not ends_with_block(value)
+        return let_else_tail(var p, i0, is_var, mk_pat(NsyPaVar(name), span_from(p, n0)), value)
+    end_stmt(var p, value)
+    if is_var
+        return mk_st(NsyStVar(name, ty, value), span_from(p, i0))
+    mk_st(NsyStLet(name, is_mut, ty, value), span_from(p, i0))
+
+fn parse_let_tuple(var p: P, i0: Int, is_var: Bool) -> NsyStmt
+    advance(var p)
+    let pats = pattern_list(var p, NsyPuRParen)
+    expect_close(var p, NsyPuLParen, NsyPuRParen)
+    let tuple_pat = mk_pat(NsyPaTuple(pats), span_from(p, i0 + 1))
+    expect_pu(var p, NsyPuAssign)
+    let value = p_expr(var p)
+    if at_kw(p, NsyKwElse)
+        return let_else_tail(var p, i0, is_var, tuple_pat, value)
+    expect_newline(var p)
+    mk_st(NsyStLetTuple(is_var, pats, value), span_from(p, i0))
+
+// From the `else` of `let P = e else …`: an indented block, or one
+// statement on the same line.
+fn let_else_tail(var p: P, i0: Int, is_var: Bool, pat: NsyPat, value: NsyExpr) -> NsyStmt
+    expect_kw(var p, NsyKwElse)
+    var body: [NsyStmt] = []
+    var inline = false
+    if is_newline(p, p.i)
+        body = parse_block(var p)
+    else
+        inline = true
+        let s0 = p.i
+        if at_kw(p, NsyKwReturn) or at_kw(p, NsyKwBreak)
+            list.push(body, parse_jump(var p))
+        else if accept_kw(var p, NsyKwContinue)
+            expect_newline(var p)
+            list.push(body, mk_st(NsyStContinue, span_from(p, s0)))
+        else
+            let e = p_expr(var p)
+            expect_newline(var p)
+            list.push(body, mk_st(NsyStExpr(e), span_from(p, s0)))
+    mk_st(NsyStLetElse(is_var, pat, value, body, inline), span_from(p, i0))
+
+// `system` and `wrapping`, each followed by an indented block.
+fn parse_marked_block(var p: P) -> NsyStmt
+    let i0 = p.i
+    let is_system = at_kw(p, NsyKwSystem)
+    advance(var p)
+    let body = parse_block(var p)
+    if is_system
+        return mk_st(NsyStSystem(body), span_from(p, i0))
+    mk_st(NsyStWrapping(body), span_from(p, i0))
+
+fn parse_discharge(var p: P) -> NsyStmt
+    let i0 = p.i
+    advance(var p)
+    let effects = parse_effects(var p)
+    let body = parse_block(var p)
+    mk_st(NsyStDischarge(effects, body), span_from(p, i0))
+
+// The value of a plain string literal, or a fault and `""`.
+fn take_text(var p: P) -> Str
+    match lit_kind(p, p.i)
+        Some(k) =>
+            match k
+                NsyLitStr(value, form) =>
+                    advance(var p)
+                    return value
+                _                      =>
+                    pass
+        None    =>
+            pass
+    fail(var p, NsyPfExpected("a string"))
+    ""
+
+// `asm arch { "t" } clobbers "a"` and the indented operand form.
+fn parse_asm(var p: P) -> NsyStmt
+    let i0 = p.i
+    advance(var p)
+    let arch = expect_ident(var p)
+    var items: [NsyAsmItem] = []
+    var template = ""
+    var inline = false
+    if accept_pu(var p, NsyPuLBrace)
+        inline = true
+        template = take_text(var p)
+        expect_close(var p, NsyPuLBrace, NsyPuRBrace)
+        if is_ident(p, p.i)
+            advance(var p)
+            list.push(items, asm_clobber(var p))
+            while accept_pu(var p, NsyPuComma)
+                list.push(items, asm_clobber(var p))
+        expect_newline(var p)
+    else
+        expect_newline(var p)
+        if is_indent(p, p.i)
+            advance(var p)
+        else
+            fail(var p, NsyPfMissingBody)
+        template = take_text(var p)
+        expect_newline(var p)
+        while not at_end(p) and not p.broken
+            let a0 = p.i
+            let item = asm_item(var p)
+            if p.broken
+                recover(var p, a0)
+            else
+                list.push(items, item)
+        accept_dedent(var p)
+    let block = NsyAsmBlock { arch: arch,
+        template: template,
+        inline: inline,
+        items: items,
+        span: span_from(p, i0) }
+    mk_st(NsyStAsm(block), span_from(p, i0))
+
+fn asm_clobber(var p: P) -> NsyAsmItem
+    let c0 = p.i
+    let text = take_text(var p)
+    NsyAsmClobber(text, span_from(p, c0))
+
+// One line of an asm block: `input n = e @ "c"`, `output n: T @ "c"`
+// or `clobber "r"`.
+fn asm_item(var p: P) -> NsyAsmItem
+    let i0 = p.i
+    let word = expect_ident(var p)
+    if word == "clobber"
+        let item = asm_clobber(var p)
+        expect_newline(var p)
+        return item
+    let name = expect_ident(var p)
+    var value: ?NsyExpr = None
+    var ty: ?NsyType = None
+    if word == "input"
+        expect_pu(var p, NsyPuAssign)
+        value = Some(p_expr(var p))
+    else
+        expect_pu(var p, NsyPuColon)
+        ty = Some(p_type(var p))
+    expect_pu(var p, NsyPuAt)
+    let constraint = take_text(var p)
+    expect_newline(var p)
+    let op = NsyAsmOperand { name: name,
+        value: value,
+        ty: ty,
+        constraint: constraint,
+        span: span_from(p, i0) }
+    if word == "input"
+        return NsyAsmIn(op)
+    NsyAsmOut(op)
+
+// ── declarations ────────────────────────────────────────────────────
+
+fn mk_dc(kind: NsyDeclKind, sp: NsySpan) -> NsyDecl
+    NsyDecl { kind: kind, span: sp }
+
+// The contextual word `w`, which the lexer hands over as a name.
+fn expect_word(var p: P, w: Str)
+    if is_ident(p, p.i) and text_at(p, p.i) == w
+        advance(var p)
+    else
+        fail(var p, NsyPfExpected("`" + w + "`"))
+
+fn at_word(p: P, w: Str) -> Bool
+    is_ident(p, p.i) and text_at(p, p.i) == w
+
+// A declaration or, in script mode, a statement; recovered at the line.
+fn parse_decl_r(var p: P) -> NsyDecl
+    let i0 = p.i
+    let d = parse_decl(var p)
+    if p.broken
+        return mk_dc(NsyDcError, recover(var p, i0))
+    d
+
+// `@when(cond)` on a line of its own, where the argument is an
+// expression and not a `label = value` pair.
+fn at_when_marker(p: P) -> Bool
+    if not at_pu(p, NsyPuAt) or not is_ident(p, p.i + 1) or text_at(p, p.i + 1) != "when"
+        return false
+    if not is_pu(p, p.i + 2, NsyPuLParen)
+        return false
+    not (is_ident(p, p.i + 3) and is_pu(p, p.i + 4, NsyPuAssign))
+
+fn parse_when_marker(var p: P) -> NsyDecl
+    let i0 = p.i
+    advance(var p)
+    advance(var p)
+    advance(var p)
+    let cond = p_expr(var p)
+    expect_close(var p, NsyPuLParen, NsyPuRParen)
+    expect_newline(var p)
+    mk_dc(NsyDcWhen(cond), span_from(p, i0))
+
+fn parse_annots(var p: P, into: [NsyAnnot]) -> [NsyAnnot]
+    var out = into[:]
+    while at_pu(p, NsyPuAt) and not at_when_marker(p)
+        list.push(out, parse_annotation(var p, true))
+    out
+
+// What annotations and `pub` an item carried, and the token the item
+// starts at.
+fn parse_decl(var p: P) -> NsyDecl
+    let i0 = p.i
+    if at_when_marker(p)
+        return parse_when_marker(var p)
+    var annots = parse_annots(var p, [])
+    let is_pub = accept_kw(var p, NsyKwPub)
+    if is_pub
+        annots = parse_annots(var p, annots)
+    if at_kw(p, NsyKwFn) or at_kw(p, NsyKwAsync)
+        return mk_dc(NsyDcFn(parse_fn(var p, i0, annots, is_pub, false)), span_from(p, i0))
+    if at_kw(p, NsyKwConst)
+        return parse_const(var p, i0, annots, is_pub)
+    if at_kw(p, NsyKwStruct)
+        return parse_struct(var p, i0, annots, is_pub)
+    if at_kw(p, NsyKwEnum)
+        return parse_enum(var p, i0, annots, is_pub)
+    if at_kw(p, NsyKwTrait)
+        return parse_trait(var p, i0, annots, is_pub)
+    if at_kw(p, NsyKwAlias)
+        return parse_alias(var p, i0, annots, is_pub)
+    if at_kw(p, NsyKwType)
+        fail(var p, NsyPfExpected("`alias` to declare a type alias"))
+        return mk_dc(NsyDcError, here_span(p))
+    if at_kw(p, NsyKwUse)
+        return parse_use(var p, i0, is_pub)
+    if at_kw(p, NsyKwPeripheral) and is_kw(p, p.i + 1, NsyKwType)
+        return parse_peripheral_type(var p, i0, is_pub)
+    parse_embedded_or_stmt(var p, i0, annots, is_pub)
+
+// The declarations that take neither annotations nor `pub`, and the
+// statement a file may open with in script mode.
+fn parse_embedded_or_stmt(var p: P, i0: Int, annots: [NsyAnnot], is_pub: Bool) -> NsyDecl
+    if list.len(annots) > 0
+        fail(var p, NsyPfExpected("a declaration that takes annotations"))
+        return mk_dc(NsyDcError, here_span(p))
+    if is_pub
+        fail(var p, NsyPfExpected("a declaration that can be `pub`"))
+        return mk_dc(NsyDcError, here_span(p))
+    if at_kw(p, NsyKwImpl)
+        return parse_impl(var p, i0)
+    if at_kw(p, NsyKwErrorKind)
+        return parse_error_kind(var p, i0)
+    if at_kw(p, NsyKwStateMachine)
+        return parse_state_machine(var p, i0)
+    if at_kw(p, NsyKwRegister)
+        return mk_dc(NsyDcRegister(parse_register(var p, i0)), span_from(p, i0))
+    if at_kw(p, NsyKwPeripheral)
+        return parse_peripheral(var p, i0)
+    if at_kw(p, NsyKwMemoryMap)
+        return mk_dc(NsyDcMemoryMap(parse_memory_map(var p, i0)), span_from(p, i0))
+    if at_kw(p, NsyKwVectorTable)
+        return parse_vector_table(var p, i0)
+    if at_kw(p, NsyKwBsp)
+        return parse_bsp(var p, i0)
+    if at_kw(p, NsyKwPrompt)
+        return parse_prompt(var p, i0)
+    if at_kw(p, NsyKwStatic)
+        return parse_static(var p, i0, is_pub)
+    if at_word(p, "frame") and is_ident(p, p.i + 1) and is_pu(p, p.i + 2, NsyPuAssign)
+        return parse_frame(var p, i0)
+    mk_dc(NsyDcStmt(parse_stmt(var p)), span_from(p, i0))
+
+// ── annotations ─────────────────────────────────────────────────────
+
+// `@name`, `@name(args)` and the dotted `@ns.name`.  `line` says the
+// annotation is a line of its own and ends with a newline; a member's
+// annotation shares its line with the member.
+fn parse_annotation(var p: P, line: Bool) -> NsyAnnot
+    let i0 = p.i
+    advance(var p)
+    var name = expect_ident(var p)
+    if at_pu(p, NsyPuDot) and is_ident(p, p.i + 1)
+        advance(var p)
+        name = name + "." + expect_ident(var p)
+    var args: [NsyAnnArg] = []
+    var parens = false
+    if accept_pu(var p, NsyPuLParen)
+        parens = true
+        while not at_pu(p, NsyPuRParen) and not at_end(p)
+            list.push(args, parse_ann_arg(var p))
+            if not accept_pu(var p, NsyPuComma)
+                break
+        expect_close(var p, NsyPuLParen, NsyPuRParen)
+    if line
+        expect_newline(var p)
+    NsyAnnot { name: name, args: args, parens: parens, span: span_from(p, i0) }
+
+fn parse_ann_arg(var p: P) -> NsyAnnArg
+    let i0 = p.i
+    var label: ?Str = None
+    if is_ident(p, p.i) and is_pu(p, p.i + 1, NsyPuAssign)
+        label = Some(expect_ident(var p))
+        advance(var p)
+    NsyAnnArg { label: label, value: parse_ann_value(var p), span: span_from(p, i0) }
+
+fn parse_ann_value(var p: P) -> NsyAnnValue
+    match lit_kind(p, p.i)
+        Some(k) =>
+            match k
+                NsyLitNull =>
+                    pass
+                _          =>
+                    return NsyAvLit(take_lit(var p, k))
+        None    =>
+            pass
+    if accept_kw(var p, NsyKwSystem)
+        return NsyAvName("system")
+    var name = expect_ident(var p)
+    if accept_pu(var p, NsyPuMinus)
+        name = name + "-" + hyphen_part(var p)
+        if accept_pu(var p, NsyPuMinus)
+            name = name + "-" + hyphen_part(var p)
+    NsyAvName(name)
+
+// A number or a word after a `-` in a requirement id, as written.
+fn hyphen_part(var p: P) -> Str
+    if is_int(p, p.i)
+        let s = text_at(p, p.i)
+        advance(var p)
+        return s
+    expect_ident(var p)
+
+// ── functions ───────────────────────────────────────────────────────
+
+fn parse_tparams(var p: P) -> [NsyTypeParam]
+    var out: [NsyTypeParam] = []
+    if not accept_pu(var p, NsyPuLt)
+        return out
+    list.push(out, parse_tparam(var p))
+    while accept_pu(var p, NsyPuComma)
+        list.push(out, parse_tparam(var p))
+    close_angle(var p)
+    out
+
+fn parse_tparam(var p: P) -> NsyTypeParam
+    let i0 = p.i
+    let name = expect_ident(var p)
+    var bounds: [NsyBound] = []
+    if accept_pu(var p, NsyPuColon)
+        list.push(bounds, parse_bound(var p))
+        while accept_pu(var p, NsyPuPlus)
+            list.push(bounds, parse_bound(var p))
+    NsyTypeParam { name: name, bounds: bounds, span: span_from(p, i0) }
+
+// `Ord`, `m.Ord` and `Read[e]`.
+fn parse_bound(var p: P) -> NsyBound
+    let i0 = p.i
+    let name = expect_path(var p)
+    var binds: ?Str = None
+    if accept_pu(var p, NsyPuLBracket)
+        binds = Some(expect_ident(var p))
+        expect_close(var p, NsyPuLBracket, NsyPuRBracket)
+    NsyBound { name: name, binds_effect: binds, span: span_from(p, i0) }
+
+fn parse_params(var p: P) -> [NsyParam]
+    var out: [NsyParam] = []
+    expect_pu(var p, NsyPuLParen)
+    while not at_pu(p, NsyPuRParen) and not at_end(p)
+        list.push(out, parse_param(var p))
+        if not accept_pu(var p, NsyPuComma)
+            break
+    expect_close(var p, NsyPuLParen, NsyPuRParen)
+    out
+
+fn parse_param(var p: P) -> NsyParam
+    let i0 = p.i
+    var mode = NsyPmPlain
+    if accept_kw(var p, NsyKwVar)
+        mode = NsyPmVar
+    else if accept_kw(var p, NsyKwMut)
+        mode = NsyPmMut
+    if accept_kw(var p, NsyKwSelf)
+        return NsyParam { name: "self", mode: mode, ty: None, default: None, span: span_from(p, i0) }
+    let name = expect_binder(var p)
+    expect_pu(var p, NsyPuColon)
+    let ty = p_type(var p)
+    var default: ?NsyExpr = None
+    if accept_pu(var p, NsyPuAssign)
+        default = Some(p_expr(var p))
+    NsyParam { name: name, mode: mode, ty: Some(ty), default: default, span: span_from(p, i0) }
+
+// What follows a signature's parameters: `-> T` and the effect clause.
+struct Sig
+    ret: ?NsyType
+    ret_readonly: Bool
+    effects: NsyEffects
+
+fn parse_sig_tail(var p: P) -> Sig
+    var ret: ?NsyType = None
+    var readonly = false
+    if accept_pu(var p, NsyPuArrow)
+        readonly = accept_kw(var p, NsyKwReadonly)
+        ret = Some(p_type(var p))
+    Sig { ret: ret, ret_readonly: readonly, effects: parse_effects(var p) }
+
+fn parse_fn(var p: P, i0: Int, annots: [NsyAnnot], is_pub: Bool, is_const: Bool) -> NsyFn
+    let is_async = accept_kw(var p, NsyKwAsync)
+    expect_kw(var p, NsyKwFn)
+    let name = expect_ident(var p)
+    let tparams = parse_tparams(var p)
+    let params = parse_params(var p)
+    let sig = parse_sig_tail(var p)
+    var body: [NsyStmt] = []
+    var has_body = false
+    if is_newline(p, p.i) and is_indent(p, p.i + 1)
+        has_body = true
+        body = parse_block(var p)
+    else
+        expect_newline(var p)
+    NsyFn { annots: annots, is_pub: is_pub, is_async: is_async, is_const: is_const,
+            name: name, tparams: tparams, params: params, ret: sig.ret,
+            ret_readonly: sig.ret_readonly, effects: sig.effects, has_body: has_body,
+            body: body, span: span_from(p, i0) }
+
+// `const NAME = e`, `const NAME: T = e` and `const fn`.
+fn parse_const(var p: P, i0: Int, annots: [NsyAnnot], is_pub: Bool) -> NsyDecl
+    advance(var p)
+    if at_kw(p, NsyKwFn) or at_kw(p, NsyKwAsync)
+        return mk_dc(NsyDcFn(parse_fn(var p, i0, annots, is_pub, true)), span_from(p, i0))
+    if list.len(annots) > 0
+        fail(var p, NsyPfExpected("`fn` after annotations on a `const`"))
+    let name = expect_ident(var p)
+    var ty: ?NsyType = None
+    if accept_pu(var p, NsyPuColon)
+        ty = Some(p_type(var p))
+    expect_pu(var p, NsyPuAssign)
+    let value = p_expr(var p)
+    expect_newline(var p)
+    let c = NsyConst { is_pub: is_pub, name: name, ty: ty, value: value, span: span_from(p, i0) }
+    mk_dc(NsyDcConst(c), span_from(p, i0))
+
+fn parse_alias(var p: P, i0: Int, annots: [NsyAnnot], is_pub: Bool) -> NsyDecl
+    advance(var p)
+    let name = expect_ident(var p)
+    let tparams = parse_tparams(var p)
+    expect_pu(var p, NsyPuAssign)
+    let ty = p_type(var p)
+    expect_newline(var p)
+    let a = NsyAlias { annots: annots,
+        is_pub: is_pub,
+        name: name,
+        tparams: tparams,
+        ty: ty,
+        span: span_from(p, i0) }
+    mk_dc(NsyDcAlias(a), span_from(p, i0))
+
+// ── structs, enums and traits ───────────────────────────────────────
+
+// An indented block opened by the header just read, if there is one.
+fn at_block(p: P) -> Bool
+    is_newline(p, p.i) and is_indent(p, p.i + 1)
+
+fn open_block(var p: P)
+    advance(var p)
+    advance(var p)
+
+fn parse_struct(var p: P, i0: Int, annots: [NsyAnnot], is_pub: Bool) -> NsyDecl
+    advance(var p)
+    let name = expect_ident(var p)
+    let tparams = parse_tparams(var p)
+    var fields: [NsyField] = []
+    if at_block(p)
+        open_block(var p)
+        while not at_end(p)
+            let f0 = p.i
+            let f = parse_field(var p)
+            if p.broken
+                recover(var p, f0)
+            else
+                list.push(fields, f)
+        accept_dedent(var p)
+    else
+        expect_newline(var p)
+    let s = NsyStruct { annots: annots, is_pub: is_pub, name: name, tparams: tparams,
+                        fields: fields, span: span_from(p, i0) }
+    mk_dc(NsyDcStruct(s), span_from(p, i0))
+
+// One struct member.  Annotations written on the member's line come
+// first.
+fn parse_field(var p: P) -> NsyField
+    let i0 = p.i
+    var annots: [NsyAnnot] = []
+    while at_pu(p, NsyPuAt)
+        list.push(annots, parse_annotation(var p, false))
+    let is_mut = accept_kw(var p, NsyKwVar) or accept_kw(var p, NsyKwMut)
+    let name = expect_ident(var p)
+    expect_pu(var p, NsyPuColon)
+    let ty = p_type(var p)
+    var default: ?NsyExpr = None
+    if accept_pu(var p, NsyPuAssign)
+        default = Some(p_expr(var p))
+    expect_newline(var p)
+    NsyField { annots: annots,
+        is_mut: is_mut,
+        name: name,
+        ty: ty,
+        default: default,
+        span: span_from(p, i0) }
+
+fn parse_enum(var p: P, i0: Int, annots: [NsyAnnot], is_pub: Bool) -> NsyDecl
+    advance(var p)
+    let name = expect_ident(var p)
+    let tparams = parse_tparams(var p)
+    let variants = parse_variants(var p)
+    let e = NsyEnum { annots: annots, is_pub: is_pub, name: name, tparams: tparams,
+                      variants: variants, span: span_from(p, i0) }
+    mk_dc(NsyDcEnum(e), span_from(p, i0))
+
+// The indented variants of an enum or a state machine's section.
+fn parse_variants(var p: P) -> [NsyVariant]
+    var out: [NsyVariant] = []
+    if not at_block(p)
+        fail(var p, NsyPfMissingBody)
+        return out
+    open_block(var p)
+    while not at_end(p)
+        let v0 = p.i
+        let v = parse_variant(var p)
+        if p.broken
+            recover(var p, v0)
+        else
+            list.push(out, v)
+    accept_dedent(var p)
+    out
+
+fn parse_variant(var p: P) -> NsyVariant
+    let i0 = p.i
+    let name = expect_ident(var p)
+    let fields = parse_variant_fields(var p)
+    expect_newline(var p)
+    NsyVariant { name: name, fields: fields, span: span_from(p, i0) }
+
+// `(name: T, other: U)`, when written.
+fn parse_variant_fields(var p: P) -> [NsyVariantField]
+    var out: [NsyVariantField] = []
+    if accept_pu(var p, NsyPuLParen)
+        while not at_pu(p, NsyPuRParen) and not at_end(p)
+            let f0 = p.i
+            let fname = expect_ident(var p)
+            expect_pu(var p, NsyPuColon)
+            list.push(out, NsyVariantField { name: fname, ty: p_type(var p), span: span_from(p, f0) })
+            if not accept_pu(var p, NsyPuComma)
+                break
+        expect_close(var p, NsyPuLParen, NsyPuRParen)
+    out
+
+fn parse_trait(var p: P, i0: Int, annots: [NsyAnnot], is_pub: Bool) -> NsyDecl
+    advance(var p)
+    let name = expect_ident(var p)
+    let tparams = parse_tparams(var p)
+    var effect_params: [Str] = []
+    if accept_pu(var p, NsyPuLBracket)
+        list.push(effect_params, expect_ident(var p))
+        while accept_pu(var p, NsyPuComma)
+            list.push(effect_params, expect_ident(var p))
+        expect_close(var p, NsyPuLBracket, NsyPuRBracket)
+    var bounds: [Str] = []
+    if accept_pu(var p, NsyPuColon)
+        list.push(bounds, expect_path(var p))
+        while accept_pu(var p, NsyPuPlus)
+            list.push(bounds, expect_path(var p))
+    var assoc: [NsyAssocType] = []
+    var members: [NsyTraitMember] = []
+    if at_block(p)
+        open_block(var p)
+        while not at_end(p)
+            let m0 = p.i
+            if at_kw(p, NsyKwType)
+                list.push(assoc, parse_assoc_type(var p))
+            else
+                let m = parse_trait_member(var p)
+                if not p.broken
+                    list.push(members, m)
+            if p.broken
+                recover(var p, m0)
+        accept_dedent(var p)
+    else
+        expect_newline(var p)
+    let t = NsyTrait { annots: annots, is_pub: is_pub, name: name, tparams: tparams,
+                       effect_params: effect_params, bounds: bounds, assoc_types: assoc,
+                       members: members, span: span_from(p, i0) }
+    mk_dc(NsyDcTrait(t), span_from(p, i0))
+
+fn parse_assoc_type(var p: P) -> NsyAssocType
+    let i0 = p.i
+    advance(var p)
+    let name = expect_ident(var p)
+    var default: ?NsyType = None
+    if accept_pu(var p, NsyPuAssign)
+        default = Some(p_type(var p))
+    expect_newline(var p)
+    NsyAssocType { name: name, default: default, span: span_from(p, i0) }
+
+// A trait member: a signature, or a default method when a body follows.
+fn parse_trait_member(var p: P) -> NsyTraitMember
+    let i0 = p.i
+    let f = parse_fn(var p, i0, [], false, false)
+    if f.has_body
+        return NsyTmDefault(f)
+    NsyTmSig(NsyFnSig { is_async: f.is_async, name: f.name, tparams: f.tparams, params: f.params,
+                        ret: f.ret, ret_readonly: f.ret_readonly, effects: f.effects, span: f.span })
+
+// ── impl, use, alias, const, static, frame, prompt ──────────────────
+
+fn parse_impl(var p: P, i0: Int) -> NsyDecl
+    advance(var p)
+    let first = expect_path(var p)
+    var trait_name = first
+    var trait_args: [NsyType] = []
+    var effects = parse_effects_none(p)
+    var target = err_type(p)
+    if at_pu(p, NsyPuLt)
+        advance(var p)
+        trait_args = type_args(var p)
+    if at_pu(p, NsyPuLBracket)
+        effects = parse_effects(var p)
+    if accept_kw(var p, NsyKwFor)
+        target = p_type(var p)
+    else
+        trait_name = ""
+        target = NsyType { kind: NsyTyName(first), span: span_from(p, i0 + 1) }
+        trait_args = []
+    var assoc: [NsyAssocBind] = []
+    var fns: [NsyFn] = []
+    var pass_body = false
+    if at_block(p)
+        open_block(var p)
+        if at_kw(p, NsyKwPass) and is_newline(p, p.i + 1)
+            pass_body = true
+            advance(var p)
+            advance(var p)
+        while not at_end(p)
+            let m0 = p.i
+            parse_impl_item(var p, var assoc, var fns)
+            if p.broken
+                recover(var p, m0)
+        accept_dedent(var p)
+    else
+        expect_newline(var p)
+    let im = NsyImpl { trait_name: trait_name, trait_args: trait_args, effects: effects,
+                       target: target, assoc_types: assoc, fns: fns, pass_body: pass_body,
+                       span: span_from(p, i0) }
+    mk_dc(NsyDcImpl(im), span_from(p, i0))
+
+fn parse_effects_none(p: P) -> NsyEffects
+    NsyEffects { labels: [], written: false, span: NsySpan { start: p.last, stop: p.last } }
+
+// One item of an impl body: `type Item = T` or a method.
+fn parse_impl_item(var p: P, var assoc: [NsyAssocBind], var fns: [NsyFn])
+    let i0 = p.i
+    if accept_kw(var p, NsyKwType)
+        let name = expect_ident(var p)
+        expect_pu(var p, NsyPuAssign)
+        let ty = p_type(var p)
+        expect_newline(var p)
+        list.push(assoc, NsyAssocBind { name: name, ty: ty, span: span_from(p, i0) })
+        return
+    let annots = parse_annots(var p, [])
+    let is_pub = accept_kw(var p, NsyKwPub)
+    list.push(fns, parse_fn(var p, i0, annots, is_pub, accept_kw(var p, NsyKwConst)))
+
+fn parse_use(var p: P, i0: Int, is_pub: Bool) -> NsyDecl
+    advance(var p)
+    var segs: [Str] = [expect_ident(var p)]
+    var names: ?[NsyUseName] = None
+    var glob = false
+    var going = true
+    while going and at_pu(p, NsyPuDot)
+        if is_pu(p, p.i + 1, NsyPuLBrace)
+            advance(var p)
+            advance(var p)
+            names = Some(parse_use_names(var p))
+            going = false
+        else if is_pu(p, p.i + 1, NsyPuStar)
+            advance(var p)
+            advance(var p)
+            glob = true
+            going = false
+        else
+            advance(var p)
+            list.push(segs, expect_ident(var p))
+    var bind_as: ?Str = None
+    if accept_kw(var p, NsyKwAs)
+        bind_as = Some(expect_ident(var p))
+    expect_newline(var p)
+    let u = NsyUse { path: segs,
+        names: names,
+        bind_as: bind_as,
+        glob: glob,
+        is_pub: is_pub,
+        span: span_from(p, i0) }
+    mk_dc(NsyDcUse(u), span_from(p, i0))
+
+// The names of `use a.{b, c as d}`, with the closing brace.
+fn parse_use_names(var p: P) -> [NsyUseName]
+    var out: [NsyUseName] = []
+    while not at_pu(p, NsyPuRBrace) and not at_end(p)
+        let n0 = p.i
+        let name = expect_ident(var p)
+        var rename: ?Str = None
+        if accept_kw(var p, NsyKwAs)
+            rename = Some(expect_ident(var p))
+        list.push(out, NsyUseName { name: name, rename: rename, span: span_from(p, n0) })
+        if not accept_pu(var p, NsyPuComma)
+            break
+    expect_close(var p, NsyPuLBrace, NsyPuRBrace)
+    out
+
+fn parse_static(var p: P, i0: Int, is_pub: Bool) -> NsyDecl
+    advance(var p)
+    let name = expect_ident(var p)
+    expect_pu(var p, NsyPuColon)
+    expect_pu(var p, NsyPuLBracket)
+    expect_word(var p, "u8")
+    expect_pu(var p, NsyPuSemi)
+    let size = expect_int(var p)
+    expect_close(var p, NsyPuLBracket, NsyPuRBracket)
+    var addr: ?NsyLit = None
+    if at_word(p, "at")
+        advance(var p)
+        addr = Some(expect_int(var p))
+    expect_newline(var p)
+    let s = NsyStatic { is_pub: is_pub, name: name, size: size, addr: addr, span: span_from(p, i0) }
+    mk_dc(NsyDcStatic(s), span_from(p, i0))
+
+fn parse_frame(var p: P, i0: Int) -> NsyDecl
+    advance(var p)
+    let name = expect_ident(var p)
+    expect_pu(var p, NsyPuAssign)
+    var layers: [NsyFrameLayer] = [frame_layer(var p)]
+    while accept_pu(var p, NsyPuPlusPlus)
+        list.push(layers, frame_layer(var p))
+    expect_newline(var p)
+    mk_dc(NsyDcFrame(NsyFrame { name: name, layers: layers, span: span_from(p, i0) }), span_from(p, i0))
+
+fn frame_layer(var p: P) -> NsyFrameLayer
+    let i0 = p.i
+    if accept_pu(var p, NsyPuLBracket)
+        let name = expect_ident(var p)
+        expect_close(var p, NsyPuLBracket, NsyPuRBracket)
+        return NsyFrameLayer { name: name, bracketed: true, span: span_from(p, i0) }
+    NsyFrameLayer { name: expect_ident(var p), bracketed: false, span: span_from(p, i0) }
+
+fn parse_prompt(var p: P, i0: Int) -> NsyDecl
+    advance(var p)
+    let name = expect_ident(var p)
+    var params: [NsyParam] = []
+    var body = ""
+    var base: ?Str = None
+    var items: [NsyPromptItem] = []
+    if at_pu(p, NsyPuLParen)
+        params = parse_params(var p)
+        expect_pu(var p, NsyPuAssign)
+        body = take_text(var p)
+        if not is_eof(p, p.i)
+            expect_newline(var p)
+    else
+        expect_pu(var p, NsyPuColon)
+        base = Some(expect_ident(var p))
+        if at_block(p)
+            open_block(var p)
+            while not at_end(p)
+                let m0 = p.i
+                let it = parse_prompt_item(var p)
+                if p.broken
+                    recover(var p, m0)
+                else
+                    list.push(items, it)
+            accept_dedent(var p)
+        else
+            fail(var p, NsyPfMissingBody)
+    let pr = NsyPrompt { name: name,
+        params: params,
+        body: body,
+        base: base,
+        items: items,
+        span: span_from(p, i0) }
+    mk_dc(NsyDcPrompt(pr), span_from(p, i0))
+
+fn parse_prompt_item(var p: P) -> NsyPromptItem
+    let i0 = p.i
+    let word = expect_ident(var p)
+    if is_str(p, p.i)
+        if word != "append"
+            fail(var p, NsyPfExpected("`append`"))
+        let text = take_text(var p)
+        expect_newline(var p)
+        return NsyPromptItem { kind: NsyPiAppend(text), span: span_from(p, i0) }
+    expect_pu(var p, NsyPuAssign)
+    let value = p_expr(var p)
+    expect_newline(var p)
+    NsyPromptItem { kind: NsyPiOverride(word, value), span: span_from(p, i0) }
+
+// ── error_kind and state_machine ────────────────────────────────────
+
+fn parse_error_kind(var p: P, i0: Int) -> NsyDecl
+    advance(var p)
+    let name = expect_ident(var p)
+    var variants: [NsyErrorVariant] = []
+    if at_block(p)
+        open_block(var p)
+        while not at_end(p)
+            let v0 = p.i
+            let v = parse_error_variant(var p)
+            if p.broken
+                recover(var p, v0)
+            else
+                list.push(variants, v)
+        accept_dedent(var p)
+    else
+        fail(var p, NsyPfMissingBody)
+    let ek = NsyErrorKind { name: name, variants: variants, span: span_from(p, i0) }
+    mk_dc(NsyDcErrorKind(ek), span_from(p, i0))
+
+fn parse_error_variant(var p: P) -> NsyErrorVariant
+    let i0 = p.i
+    let name = expect_ident(var p)
+    let fields = parse_variant_fields(var p)
+    expect_word(var p, "code")
+    expect_pu(var p, NsyPuColon)
+    let code = take_text(var p)
+    expect_newline(var p)
+    NsyErrorVariant { name: name, fields: fields, code: code, span: span_from(p, i0) }
+
+fn parse_state_machine(var p: P, i0: Int) -> NsyDecl
+    advance(var p)
+    let name = expect_ident(var p)
+    var states: [NsyVariant] = []
+    var events: [NsyVariant] = []
+    var transitions: [NsyTransition] = []
+    if at_block(p)
+        open_block(var p)
+        expect_word(var p, "states")
+        states = parse_variants(var p)
+        expect_word(var p, "events")
+        events = parse_variants(var p)
+        expect_word(var p, "transitions")
+        transitions = parse_transitions(var p)
+        accept_dedent(var p)
+    else
+        fail(var p, NsyPfMissingBody)
+    let sm = NsyStateMachine { name: name, states: states, events: events,
+                               transitions: transitions, span: span_from(p, i0) }
+    mk_dc(NsyDcStateMachine(sm), span_from(p, i0))
+
+fn parse_transitions(var p: P) -> [NsyTransition]
+    var out: [NsyTransition] = []
+    if not at_block(p)
+        fail(var p, NsyPfMissingBody)
+        return out
+    open_block(var p)
+    while not at_end(p)
+        let t0 = p.i
+        let t = parse_transition(var p)
+        if p.broken
+            recover(var p, t0)
+        else
+            list.push(out, t)
+    accept_dedent(var p)
+    out
+
+fn parse_transition(var p: P) -> NsyTransition
+    let i0 = p.i
+    expect_pu(var p, NsyPuLParen)
+    let state_pat = parse_pattern(var p)
+    expect_pu(var p, NsyPuComma)
+    let event_pat = parse_pattern(var p)
+    expect_close(var p, NsyPuLParen, NsyPuRParen)
+    var guard: ?NsyExpr = None
+    if accept_kw(var p, NsyKwIf)
+        guard = Some(parse_pipe(var p))
+    expect_pu(var p, NsyPuFatArrow)
+    let target = p_expr(var p)
+    expect_newline(var p)
+    NsyTransition { state_pat: state_pat,
+        event_pat: event_pat,
+        guard: guard,
+        target: target,
+        span: span_from(p, i0) }
+
+// ── registers, memory maps, vector tables, boards ───────────────────
+
+// The register width word: `u8`, `u16`, `u32` or `u64`.
+fn parse_width(var p: P) -> Int
+    let w = expect_ident(var p)
+    if w == "u8"
+        return 8
+    if w == "u16"
+        return 16
+    if w == "u32"
+        return 32
+    if w == "u64"
+        return 64
+    fail(var p, NsyPfExpected("a register width: u8, u16, u32 or u64"))
+    0
+
+fn parse_register(var p: P, i0: Int) -> NsyRegister
+    advance(var p)
+    let name = expect_ident(var p)
+    var count: ?NsyLit = None
+    if accept_pu(var p, NsyPuLBracket)
+        count = Some(expect_int(var p))
+        expect_close(var p, NsyPuLBracket, NsyPuRBracket)
+    expect_word(var p, "at")
+    let addr = expect_int(var p)
+    var stride: ?NsyLit = None
+    if count != None
+        expect_word(var p, "stride")
+        stride = Some(expect_int(var p))
+    expect_pu(var p, NsyPuColon)
+    let width = parse_width(var p)
+    expect_newline(var p)
+    var fields: [NsyRegField] = []
+    if is_indent(p, p.i)
+        advance(var p)
+        while not at_end(p)
+            let f0 = p.i
+            let f = parse_reg_field(var p)
+            if p.broken
+                recover(var p, f0)
+            else
+                list.push(fields, f)
+        accept_dedent(var p)
+    NsyRegister { name: name, addr: addr, width: width, fields: fields, count: count,
+                  stride: stride, span: span_from(p, i0) }
+
+fn parse_reg_field(var p: P) -> NsyRegField
+    let i0 = p.i
+    expect_word(var p, "field")
+    let name = expect_ident(var p)
+    expect_pu(var p, NsyPuColon)
+    let width_bits = expect_count(var p)
+    var offset: ?Int = None
+    if accept_pu(var p, NsyPuAt)
+        offset = Some(expect_count(var p))
+    expect_newline(var p)
+    NsyRegField { name: name, bits: width_bits, offset: offset, span: span_from(p, i0) }
+
+fn parse_registers(var p: P) -> [NsyRegister]
+    var out: [NsyRegister] = []
+    if not at_block(p)
+        fail(var p, NsyPfMissingBody)
+        return out
+    open_block(var p)
+    while not at_end(p)
+        let r0 = p.i
+        if at_kw(p, NsyKwRegister)
+            list.push(out, parse_register(var p, r0))
+        else
+            fail(var p, NsyPfExpected("`register`"))
+        if p.broken
+            recover(var p, r0)
+    accept_dedent(var p)
+    out
+
+fn parse_peripheral(var p: P, i0: Int) -> NsyDecl
+    mk_dc(NsyDcPeripheral(parse_peripheral_body(var p, i0)), span_from(p, i0))
+
+fn parse_peripheral_body(var p: P, i0: Int) -> NsyPeripheral
+    advance(var p)
+    let name = expect_ident(var p)
+    expect_word(var p, "at")
+    let base = expect_int(var p)
+    let regs = parse_registers(var p)
+    NsyPeripheral { name: name, base: base, registers: regs, span: span_from(p, i0) }
+
+fn parse_peripheral_type(var p: P, i0: Int, is_pub: Bool) -> NsyDecl
+    advance(var p)
+    advance(var p)
+    let name = expect_ident(var p)
+    let regs = parse_registers(var p)
+    let pt = NsyPeripheralType { is_pub: is_pub, name: name, registers: regs, span: span_from(p, i0) }
+    mk_dc(NsyDcPeripheralType(pt), span_from(p, i0))
+
+// A size: a number and an optional unit word, `512K`.
+fn parse_size(var p: P) -> NsySize
+    let lit = expect_int(var p)
+    var unit = ""
+    if is_ident(p, p.i) and tok_at(p, p.i).span.start == lit.span.stop
+        unit = expect_ident(var p)
+    NsySize { lit: lit, unit: unit }
+
+fn parse_memory_map(var p: P, i0: Int) -> NsyMemoryMap
+    advance(var p)
+    let name = expect_ident(var p)
+    var items: [NsyMapItem] = []
+    if at_block(p)
+        open_block(var p)
+        while not at_end(p)
+            let m0 = p.i
+            let it = parse_map_item(var p)
+            if p.broken
+                recover(var p, m0)
+            else
+                list.push(items, it)
+        accept_dedent(var p)
+    else
+        fail(var p, NsyPfMissingBody)
+    NsyMemoryMap { name: name, items: items, span: span_from(p, i0) }
+
+fn parse_map_item(var p: P) -> NsyMapItem
+    let i0 = p.i
+    var kind = NsyMiEntry("")
+    if at_word(p, "region")
+        advance(var p)
+        let name = expect_ident(var p)
+        expect_word(var p, "at")
+        let base = expect_int(var p)
+        expect_word(var p, "size")
+        kind = NsyMiRegion(name, base, parse_size(var p))
+    else if at_word(p, "entry_point")
+        advance(var p)
+        kind = NsyMiEntry(expect_ident(var p))
+    else
+        expect_word(var p, "section")
+        let name = section_name(var p)
+        expect_kw(var p, NsyKwIn)
+        let region = expect_ident(var p)
+        kind = NsyMiSection(name, region, section_tail(var p))
+    expect_newline(var p)
+    NsyMapItem { kind: kind, span: span_from(p, i0) }
+
+// `.text`, `.text.boot`: a dotted name that starts with a dot.
+fn section_name(var p: P) -> Str
+    var name = ""
+    while at_pu(p, NsyPuDot)
+        advance(var p)
+        name = name + "." + expect_ident(var p)
+    if name == ""
+        fail(var p, NsyPfExpected("a section name"))
+    name
+
+fn section_tail(var p: P) -> NsySectionTail
+    if is_newline(p, p.i)
+        return NsyStNone
+    if at_word(p, "load_to")
+        advance(var p)
+        return NsyStLoadTo(expect_ident(var p))
+    if at_word(p, "pad_to")
+        advance(var p)
+        return NsyStPadTo(parse_size(var p))
+    expect_word(var p, "words")
+    expect_pu(var p, NsyPuLBracket)
+    var words: [NsyLit] = [expect_int(var p)]
+    while accept_pu(var p, NsyPuComma)
+        list.push(words, expect_int(var p))
+    expect_close(var p, NsyPuLBracket, NsyPuRBracket)
+    NsyStWords(words)
+
+fn parse_vector_table(var p: P, i0: Int) -> NsyDecl
+    advance(var p)
+    let arch = expect_ident(var p)
+    var addr: ?NsyLit = None
+    if at_word(p, "at")
+        advance(var p)
+        addr = Some(expect_int(var p))
+    var slots: [NsySlot] = []
+    var irqs = NsyIrqNone
+    if at_block(p)
+        open_block(var p)
+        while not at_end(p)
+            let v0 = p.i
+            if at_word(p, "irqs")
+                irqs = parse_irqs(var p)
+            else
+                let name = expect_ident(var p)
+                let symbol = expect_ident(var p)
+                list.push(slots, NsySlot { name: name, symbol: symbol, span: span_from(p, v0) })
+            expect_newline(var p)
+            if p.broken
+                recover(var p, v0)
+        accept_dedent(var p)
+    else
+        fail(var p, NsyPfMissingBody)
+    let vt = NsyVectorTable { arch: arch, addr: addr, slots: slots, irqs: irqs, span: span_from(p, i0) }
+    mk_dc(NsyDcVectorTable(vt), span_from(p, i0))
+
+// `irqs from bsp.Name` and `irqs a = 1, b = 2`.
+fn parse_irqs(var p: P) -> NsyIrqSource
+    advance(var p)
+    if at_word(p, "from")
+        advance(var p)
+        var ns = "bsp"
+        if not accept_kw(var p, NsyKwBsp)
+            ns = expect_ident(var p)
+        expect_pu(var p, NsyPuDot)
+        return NsyIrqFromBsp(ns, expect_ident(var p))
+    var slots: [NsyIrqSlot] = []
+    list.push(slots, irq_slot(var p))
+    while accept_pu(var p, NsyPuComma)
+        list.push(slots, irq_slot(var p))
+    NsyIrqInline(slots)
+
+fn irq_slot(var p: P) -> NsyIrqSlot
+    let i0 = p.i
+    let name = expect_ident(var p)
+    expect_pu(var p, NsyPuAssign)
+    NsyIrqSlot { name: name, vector: expect_int(var p), span: span_from(p, i0) }
+
+fn parse_bsp(var p: P, i0: Int) -> NsyDecl
+    advance(var p)
+    let name = expect_ident(var p)
+    var members: [NsyBspMember] = []
+    if at_block(p)
+        open_block(var p)
+        while not at_end(p)
+            let m0 = p.i
+            let m = parse_bsp_member(var p)
+            if p.broken
+                recover(var p, m0)
+            else
+                list.push(members, m)
+        accept_dedent(var p)
+    else
+        fail(var p, NsyPfMissingBody)
+    mk_dc(NsyDcBsp(NsyBsp { name: name, members: members, span: span_from(p, i0) }), span_from(p, i0))
+
+fn parse_bsp_member(var p: P) -> NsyBspMember
+    let i0 = p.i
+    var kind = NsyBmText("", "")
+    if at_kw(p, NsyKwMemoryMap)
+        kind = NsyBmMemoryMap(parse_memory_map(var p, i0))
+    else if at_kw(p, NsyKwPeripheral)
+        kind = NsyBmPeripheral(parse_peripheral_body(var p, i0))
+    else
+        kind = parse_bsp_keyed(var p)
+    NsyBspMember { kind: kind, span: span_from(p, i0) }
+
+// A member that opens with a word: `chip "x"`, `cpu_clock_hz 64000000`,
+// `irq NAME vector 3`, or a block of lines.
+fn parse_bsp_keyed(var p: P) -> NsyBspMemberKind
+    let key = expect_ident(var p)
+    if is_str(p, p.i)
+        let value = take_text(var p)
+        expect_newline(var p)
+        return NsyBmText(key, value)
+    if is_int(p, p.i)
+        let value = expect_int(var p)
+        expect_newline(var p)
+        return NsyBmNumber(key, value)
+    if is_newline(p, p.i)
+        return NsyBmBlock(key, parse_bsp_lines(var p))
+    if key != "irq"
+        fail(var p, NsyPfExpected("a value after the member name"))
+    let name = expect_ident(var p)
+    expect_word(var p, "vector")
+    let vnum = expect_int(var p)
+    var aliases: [Str] = []
+    if accept_kw(var p, NsyKwAlias)
+        list.push(aliases, expect_ident(var p))
+        while accept_pu(var p, NsyPuComma)
+            list.push(aliases, expect_ident(var p))
+    expect_newline(var p)
+    NsyBmIrq(name, vnum, aliases)
+
+fn parse_bsp_lines(var p: P) -> [NsyBspLine]
+    var out: [NsyBspLine] = []
+    if not at_block(p)
+        fail(var p, NsyPfMissingBody)
+        return out
+    open_block(var p)
+    while not at_end(p)
+        let l0 = p.i
+        let line = parse_bsp_line(var p)
+        if p.broken
+            recover(var p, l0)
+        else
+            list.push(out, line)
+    accept_dedent(var p)
+    out
+
+fn parse_bsp_line(var p: P) -> NsyBspLine
+    let i0 = p.i
+    let name = expect_ident(var p)
+    var words: [NsyBspWord] = []
+    while not is_newline(p, p.i) and not at_end(p)
+        list.push(words, bsp_word(var p))
+    expect_newline(var p)
+    NsyBspLine { name: name, words: words, span: span_from(p, i0) }
+
+fn bsp_word(var p: P) -> NsyBspWord
+    if is_ident(p, p.i)
+        return NsyBwName(expect_ident(var p))
+    if is_int(p, p.i)
+        return NsyBwNumber(expect_int(var p))
+    if is_str(p, p.i)
+        return NsyBwText(take_text(var p))
+    fail(var p, NsyPfExpected("a name, a number or a string"))
+    advance(var p)
+    NsyBwText("")
+
+// ── entry points ────────────────────────────────────────────────────
+
+fn parse_file(var p: P) -> NsyTree
+    let i0 = 0
+    var decls: [NsyDecl] = []
+    skip_newlines(var p)
+    while not is_eof(p, p.i)
+        if is_dedent(p, p.i)
+            fail(var p, NsyPfBadIndent)
+            advance(var p)
+            p.broken = false
+        else
+            list.push(decls, parse_decl_r(var p))
+        skip_newlines(var p)
+    NsyTree { decls: decls, span: NsySpan { start: 0, stop: str.len(p.src.text) } }
+
+fn skip_newlines(var p: P)
+    while is_newline(p, p.i)
+        advance(var p)
+
+fn all_faults(toks: [NsyToken], p: P) -> [NsyParseFault]
+    var out = lexical_faults(toks)
+    for f in p.faults
+        list.push(out, f)
+    out
+
+// Parse a source text: lex it, then parse the tokens.
+//
+// ```novo
+// use nsytoken
+// use nsyparse
+//
+// fn main() [io]
+//     let r = nsyparse.parse(nsytoken.source("fn main()\n    pass\n"))
+//     println("${list.len(r.tree.decls)} ${nsyparse.is_clean(r)}")
+// ```
+pub fn parse(src: NsySource) -> NsyParseResult
+    parse_tokens(src, nsylex.lex(src))
+
+// Parse a token stream the caller already has, trivia included.
+pub fn parse_tokens(src: NsySource, toks: [NsyToken]) -> NsyParseResult
+    var p = new_parser(src, toks)
+    let tree = parse_file(var p)
+    NsyParseResult { tree: tree, faults: all_faults(toks, p) }
+
+// Did the file parse with no fault at all, lexical ones included?
+pub fn is_clean(result: NsyParseResult) -> Bool
+    list.len(result.faults) == 0
+
+// The first fault in source order, or `None` for a clean parse.
+pub fn first_fault(result: NsyParseResult) -> ?NsyParseFault
+    var best: ?NsyParseFault = None
+    for f in result.faults
+        match best
+            Some(b) =>
+                if f.span.start < b.span.start
+                    best = Some(f)
+            None    =>
+                best = Some(f)
+    best
+
+// Parse one expression from a token stream.  What follows it, a newline
+// aside, is a fault.
+pub fn parse_expr(src: NsySource, toks: [NsyToken]) -> NsyExprResult
+    var p = new_parser(src, toks)
+    let e = p_expr(var p)
+    skip_newlines(var p)
+    if not is_eof(p, p.i)
+        fail(var p, NsyPfExpected("the end of the expression"))
+    NsyExprResult { expr: e, faults: all_faults(toks, p) }
+
+// Parse one type from a token stream.
+pub fn parse_type(src: NsySource, toks: [NsyToken]) -> NsyTypeResult
+    var p = new_parser(src, toks)
+    let ty = p_type(var p)
+    skip_newlines(var p)
+    if not is_eof(p, p.i)
+        fail(var p, NsyPfExpected("the end of the type"))
+    NsyTypeResult { ty: ty, faults: all_faults(toks, p) }
+
+// The expression inside an interpolation hole, parsed from the tokens
+// the lexer already holds for it.
+pub fn parse_hole(src: NsySource, seg: NsyStrSeg) -> NsyExprResult
+    match seg
+        NsySegHole(sp, hts) =>
+            return parse_expr(src, hts)
+        NsySegLit(sp)       =>
+            let e = mk_ex(NsyExError, sp)
+            let f = NsyParseFault { kind: NsyPfExpected("an interpolation"), span: sp, resumed_at: None }
+            NsyExprResult { expr: e, faults: [f] }
+
+// ── recovery points ─────────────────────────────────────────────────
+
+// Is the token at `index` the first of a line that starts a statement or
+// a declaration at the outermost level?  A tree that is being edited is
+// re-parsed from such a place.
+pub fn is_recovery_point(toks: [NsyToken], index: Int) -> Bool
+    if index < 0 or index >= list.len(toks)
+        return false
+    if index == 0
+        return true
+    let prev = toks[index - 1]
+    match prev.kind
+        NsyTkNewline => not nsytoken.is_layout(toks[index]) and not nsytoken.is_trivia(toks[index])
+        NsyTkDedent  => not nsytoken.is_layout(toks[index]) and not nsytoken.is_trivia(toks[index])
+        _            => false
+
+// The index of the first recovery point at or after `index`, or the
+// length of the list when there is none.
+pub fn next_recovery_point(toks: [NsyToken], index: Int) -> Int
+    var j = index
+    if j < 0
+        j = 0
+    while j < list.len(toks)
+        if is_recovery_point(toks, j)
+            return j
+        j = j + 1
+    list.len(toks)
+
+// ── describing a fault ──────────────────────────────────────────────
+
+// A one-line message for a fault.
+pub fn fault_message(fault: NsyParseFault) -> Str
+    match fault.kind
+        NsyPfExpected(what) => "expected " + what
+        NsyPfUnexpected     => "unexpected token"
+        NsyPfUnclosed(open) => "unclosed `" + nsytoken.punct_text(open) + "`"
+        NsyPfMissingBody    => "expected an indented block"
+        NsyPfMissingArms    => "expected the arms of the `match`, indented"
+        NsyPfBadIndent      => "unexpected indentation"
+        NsyPfLexical(kind)  => nsytoken.fault_message(kind)
+
+// The faults whose span starts on the given 1-based line.
+pub fn faults_on_line(src: NsySource, faults: [NsyParseFault], line: Int) -> [NsyParseFault]
+    var out: [NsyParseFault] = []
+    for f in faults
+        if nsytoken.line_col(src, f.span.start).line == line
+            list.push(out, f)
+    out

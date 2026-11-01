@@ -1,0 +1,114 @@
+Program 35
+  DeclError
+  DeclError
+  ErrorKind E2 0
+  DeclError
+  DeclError
+  StateMachine M2
+    States
+      Variant A 0
+    Events
+      Variant E 0
+  DeclError
+  DeclError
+  DeclError
+  DeclError
+  Register R3 addr=Hex 1 width=8
+  DeclError
+  DeclError
+  DeclError
+  DeclError
+  DeclError
+  Peripheral P3 base=Hex 0
+  DeclError
+  DeclError
+  DeclError
+  DeclError
+  MemoryMap M2
+  DeclError
+  DeclError
+  VectorTable v2 addr=Int 0
+    Slot slot 
+    IrqsFrom bsp.
+  DeclError
+  DeclError
+  Bsp B2
+    BspBlock board 0
+  DeclError
+  DeclError
+  DeclError
+  DeclError
+  Prompt P5 base=Base params=0 body=""
+  DeclError
+  Fn tail async=0 const=0 tparams=- params=0 ret=0 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+    Body 1
+      Pass
+FAULT 3:10 expected a name
+FAULT 4:13 expected an indented block
+FAULT 6:5 expected `code`
+FAULT 7:12 expected a string
+FAULT 8:11 expected `:`
+FAULT 10:13 expected a name
+FAULT 11:16 expected an indented block
+FAULT 18:10 expected `,`
+FAULT 19:15 expected `=>`
+FAULT 20:8 expected `(`
+FAULT 20:12 expected `,`
+FAULT 22:4 expected `states`
+FAULT 25:0 expected `transitions`
+FAULT 25:8 expected a name
+FAULT 26:14 expected a number
+FAULT 27:24 expected a register width: u8, u16, u32 or u64
+FAULT 29:11 expected `:`
+FAULT 30:14 expected a number
+FAULT 31:4 expected `field`
+FAULT 31:9 expected `:`
+FAULT 32:12 expected a number
+FAULT 32:13 expected a register width: u8, u16, u32 or u64
+FAULT 33:22 expected `stride`
+FAULT 35:10 expected a name
+FAULT 36:16 expected a number
+FAULT 37:20 expected an indented block
+FAULT 39:4 expected `register`
+FAULT 40:15 expected a name
+FAULT 41:18 expected an indented block
+FAULT 43:10 expected a name
+FAULT 44:13 expected an indented block
+FAULT 46:4 expected `section`
+FAULT 47:19 expected `size`
+FAULT 48:24 expected a number
+FAULT 49:15 expected a name
+FAULT 50:11 expected a section name
+FAULT 51:14 expected `in`
+FAULT 52:17 expected a name
+FAULT 53:20 expected `words`
+FAULT 54:12 expected a section name
+FAULT 54:14 expected `words`
+FAULT 56:12 expected a name
+FAULT 57:15 expected an indented block
+FAULT 58:18 expected a number
+FAULT 59:8 expected a name
+FAULT 60:10 expected `=`
+FAULT 61:13 expected a name
+FAULT 62:17 expected `.`
+FAULT 63:8 expected a name
+FAULT 65:3 expected a name
+FAULT 66:6 expected an indented block
+FAULT 68:11 expected an indented block
+FAULT 69:9 expected a value after the member name
+FAULT 70:7 expected an indented block
+FAULT 71:9 expected `vector`
+FAULT 72:16 expected a number
+FAULT 73:9 expected an indented block
+FAULT 75:8 expected a name
+FAULT 76:14 expected a name, a number or a string
+FAULT 77:14 expected a name
+FAULT 78:14 expected a name
+FAULT 79:14 expected the end of the line
+FAULT 80:6 expected a name
+FAULT 81:9 expected `:`
+FAULT 82:17 expected `=`
+FAULT 83:15 expected an indented block
+FAULT 85:9 expected `append`
+FAULT 86:4 expected a name
+FAULT 87:20 expected a string

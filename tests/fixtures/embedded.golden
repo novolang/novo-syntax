@@ -1,0 +1,117 @@
+Program 16
+  ErrorKind ParseError 2
+    EVariant Eof code="E001" 0
+    EVariant BadByte code="E002" 2
+      VField at
+        TName Int
+      VField found
+        TName Int
+  StateMachine Door
+    States
+      Variant Open 0
+      Variant Closed 1
+        VField by
+          TName Int
+    Events
+      Variant Push 0
+      Variant Pull 1
+        VField force
+          TName Int
+    Transition guard=0
+      PEnum Open 0 parens=0
+      PEnum Push 0 parens=0
+      Call 1
+        Var Closed
+        Arg label=- var=0
+          Lit Int 1
+    Transition guard=1
+      PEnum Closed 1 parens=1
+        PWild
+      PEnum Pull 1 parens=1
+        PVar f
+      Binop >
+        Var f
+        Lit Int 3
+      Var Open
+    Transition guard=0
+      PWild
+      PWild
+      Var Open
+  Register CTRL addr=Hex 16384 width=32
+    RField en bits=1 offset=-
+    RField mode bits=3 offset=1
+  Register ARR addr=Hex 256 width=16
+    Count Int 4
+    Stride Int 8
+  Register PLAIN addr=Int 4096 width=8
+  Register WIDE addr=Hex 16 width=64
+  Peripheral UART base=Hex 1073741824
+    Register DATA addr=Hex 0 width=32
+    Register STATUS addr=Hex 4 width=32
+      RField ready bits=1 offset=0
+      RField busy bits=1 offset=-
+  PeripheralType Timer pub=0
+    Register COUNT addr=Hex 0 width=32
+  PeripheralType Exported pub=1
+    Register ONE addr=Hex 0 width=16
+  MemoryMap Layout
+    Region FLASH Hex 0 Int 512K
+    Region RAM Hex 536870912 Int 64KB
+    Region SCRATCH Int 4096 Hex 4096
+    Region BIG Hex 2147483648 Int 1M
+    Entry reset
+    Section .text in FLASH
+    Section .text.boot in FLASH
+    Section .data in FLASH load_to RAM
+    Section .boot2 in FLASH pad_to Int 256
+    Section .pad in FLASH pad_to Int 4K
+    Section .ivt in FLASH words 2
+  VectorTable cortex_m addr=Hex 0
+    Slot stack_top _estack
+    Slot reset reset_handler
+    IrqsFrom bsp.Nrf52840
+  VectorTable cortex_m addr=-
+    Slot nmi nmi_handler
+    Irq uart0 Int 2
+    Irq rtc0 Int 11
+  VectorTable riscv addr=Hex 4096
+    IrqsFrom chips.Esp
+  VectorTable plain addr=-
+    Slot reset boot
+  Bsp Board
+    BspText arch "arm"
+    BspText chip "nrf52840"
+    BspText vendor "nordic"
+    BspText target_triple "thumbv7em"
+    BspText runtime "bare"
+    BspText startup "novo"
+    BspText irq_suffix "_irq"
+    BspNumber cpu_clock_hz Int 64000000
+    BspIrq uart0 Int 2 aliases=-
+    BspIrq tim Int 3 aliases=t1,t2
+    BspBlock board 2
+      BspLine led Int 13
+      BspLine button Int 14
+    BspBlock devices 1
+      BspLine imu Bmi from "pkg" on i2c0 addr Hex 104
+    MemoryMap Inner
+      Region FLASH Hex 0 Int 1M
+    Peripheral GPIO base=Hex 1342177280
+      Register OUT addr=Hex 0 width=32
+  Fn assembly async=0 const=0 tparams=- params=0 ret=0 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+    Body 5
+      Asm cortex_m inline=1 "cpsid i"
+      Asm riscv inline=1 "csrsi mstatus, 8"
+        AsmClobber "memory"
+      Asm riscv inline=1 "nop"
+        AsmClobber "memory"
+        AsmClobber "cc"
+      Asm cortex_m inline=0 "msr control, r2"
+        AsmIn stack "{r0}"
+          Var sp
+        AsmOut result "={r1}"
+          TName Int
+        AsmClobber "memory"
+      Asm riscv inline=0 "csrs mie, {lines}"
+        AsmIn lines "r"
+          Var LINES

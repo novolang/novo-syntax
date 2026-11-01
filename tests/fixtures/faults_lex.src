@@ -1,0 +1,24 @@
+// A lexical fault is reported once, and the parser goes on.
+
+fn a()
+    let s = "bad \q escape"
+    let t = "unterminated
+    let c = 'ab'
+    let h = "${}"
+    let i = "${1 +}"
+    let j = "${1, }"
+    let k = "${a b}"
+    let l = "${f(}"
+    let n = 99999999999999999999
+    let z = ¤
+    pass
+
+fn b()
+  pass
+ pass
+
+fn c()
+	pass
+
+fn end()
+    let s = "tail

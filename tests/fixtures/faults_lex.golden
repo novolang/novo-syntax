@@ -1,0 +1,48 @@
+Program 5
+  Fn a async=0 const=0 tparams=- params=0 ret=0 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+    Body 11
+      Let s mut=0 ty=0
+        Lit Str ""
+      StmtError
+      Let c mut=0 ty=0
+        Var ab
+      StmtError
+      StmtError
+      Let j mut=0 ty=0
+        Interp 1
+          IPExpr spec=-
+            Tuple 1
+              Lit Int 1
+      StmtError
+      StmtError
+      StmtError
+      StmtError
+      Pass
+  Fn b async=0 const=0 tparams=- params=0 ret=0 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+    Body 2
+      Pass
+      Pass
+  Fn c async=0 const=0 tparams=- params=0 ret=0 ro=0 effs=- effw=0 annots=0 pub=0 body=0
+  TopStmt
+    Pass
+  Fn end async=0 const=0 tparams=- params=0 ret=0 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+    Body 1
+      StmtError
+FAULT 4:17 unknown escape — valid escapes are \" \\ \' \$ \0 \n \r \t \a \b \e \f \v \xHH \u{HEX}
+FAULT 5:12 unterminated string literal
+FAULT 6:12 malformed character literal — expected one character or escape then ', e.g. 'a', '\n', '\xFF'
+FAULT 6:15 malformed character literal — expected one character or escape then ', e.g. 'a', '\n', '\xFF'
+FAULT 12:12 integer literal out of range — it does not fit in 64 bits (SPEC §13.5)
+FAULT 13:12 unexpected character
+FAULT 13:13 unexpected character
+FAULT 18:0 inconsistent indentation
+FAULT 21:0 a tab in the indentation — indent with spaces
+FAULT 24:12 unterminated string literal
+FAULT 5:25 expected an expression
+FAULT 25:0 expected an expression
+FAULT 25:0 expected an expression
+FAULT 10:17 expected the end of the interpolation
+FAULT 25:0 unclosed `(`
+FAULT 12:32 expected an expression
+FAULT 13:14 expected an expression
+FAULT 24:17 expected an expression

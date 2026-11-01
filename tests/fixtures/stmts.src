@@ -1,0 +1,244 @@
+// Every statement form.
+
+fn bindings()
+    let a = 1
+    let mut b = 2
+    var c = 3
+    let d: Int = 4
+    var e: Float = 5.0
+    let _ = 6
+    let (x, y) = (1, 2)
+    var (p, q) = (3, 4)
+    let f = if a > 0
+        1
+    else
+        2
+    let g = match a
+        1 => "one"
+        _ => "many"
+    let h = loop
+        break 1
+    let i = x =>
+        x + 1
+
+fn assignments(xs: [Int])
+    var a = 0
+    a = 1
+    a += 1
+    a -= 1
+    a *= 2
+    a /= 2
+    a %= 3
+    a &= 1
+    a |= 2
+    a ^= 3
+    a <<= 1
+    a >>= 1
+    a >>>= 1
+    xs[0] = 5
+    p.x = 6
+    *ptr = 7
+    a = if a > 0
+        1
+    else
+        0
+    a = match a
+        0 => 1
+        _ => 2
+    a = loop
+        break 3
+
+fn jumps(xs: [Int]) -> Int
+    for x in xs
+        if x == 0
+            continue
+        if x > 100
+            break
+        if x == 50
+            return x
+    while true
+        break
+    loop
+        return 1
+    pass
+    return
+
+fn loops(xs: [Int])
+    for x in xs
+        pass
+    for (a, b) in pairs
+        pass
+    for x: Int in xs
+        pass
+    for [a, b] in xs
+        pass
+    for Point { x, y } in pts
+        pass
+    while a < 10
+        a += 1
+    let r = loop
+        break 9
+
+fn branches(n: Int)
+    if n > 0
+        pass
+    if n > 1
+        pass
+    else
+        pass
+    if n > 2
+        pass
+    elif n > 1
+        pass
+    else
+        pass
+    if n > 3
+        pass
+    else if n > 2
+        pass
+    else
+        pass
+    if n > 4
+        pass
+    else
+        if n > 5
+            pass
+    if n > 6
+        pass
+    else
+    if n > 7
+        pass
+
+fn binding_branches(o: ?Int)
+    if let Some(x) = o
+        pass
+    if var Some(y) = o
+        y += 1
+    if let Some(x) = o
+        pass
+    else
+        pass
+    if n > 0
+        pass
+    else if let Some(z) = o
+        pass
+    else
+        pass
+    if let Some(a) | None = o
+        pass
+
+fn let_else(o: ?Int, r: Result<Int, Str>)
+    let Some(x) = o else return
+    let Some(y) = o else break
+    let Some(z) = o else continue
+    let Some(w) = o else die("none")
+    var Some(v) = o else
+        return
+    let Ok(k) = r else
+        println("bad")
+        return
+    let (a, b) = pair else return
+    let n = maybe else return
+    let Point { x, y } = pt else return
+    let [h, ...t] = xs else return
+    let geo.Pt(u) = g else return
+
+fn matching(v: Shape, xs: [Int], t: (Int, Int), o: ?Int)
+    match v
+        Circle(r) => r
+        Rect(w, h) if w > h => w
+        Rect(w, h) => h
+        Empty => 0
+        Shape.Dot => 1
+        shape.Named(n) => n
+        Unit() => 2
+        Wrapped(()) => 3
+    match xs
+        [] => 0
+        [a] => a
+        [a, b] => a + b
+        [a, ...rest] => a
+        [a, ..._] => a
+        [...all] => 1
+        [...] => 2
+    match t
+        (0, _) => 0
+        (a, b) as pair => a
+    match o
+        Some(1) | Some(2) | None => 1
+        Some(-1) => 2
+        Some(0..5) => 3
+        Some(0x10..=0x20) => 4
+        Some(-5..-1) => 5
+        None => 6
+    match n
+        -9223372036854775808 => 0
+        1.5 => 1
+        -2.5 => 2
+        "text" => 3
+        true => 4
+        false => 5
+        null => 6
+        0x7F => 7
+        Point { x, y: 0 } => 8
+        Point { x, .. } => 9
+        Point { } => 10
+        z => 11
+    match n
+        1 => return 1
+        2 => return
+        3 => break 4
+        4 => break
+        5 => continue
+        6 => count += 1
+        7 => count = 2
+        8 =>
+            pass
+            pass
+        9 => match inner
+            0 => noop()
+            _ => noop()
+        10 => if a
+            pass
+        11 => if a then 1 else 2
+        _ => noop()
+
+fn blocks()
+    system
+        pass
+    wrapping
+        let a = 1
+    unsafe_discharge [io]
+        pass
+    unsafe_discharge [io, hw]
+        pass
+
+fn nested()
+    fn inner(x: Int) -> Int
+        x
+    struct Local
+        a: Int
+    enum Mode
+        On
+        Off
+
+fn returning_lambdas() -> fn(Int) -> Int
+    return x =>
+        x + 1
+
+fn expression_statements()
+    call()
+    a.b.c()
+    x?.y
+    a + b
+    n =>
+        pass
+
+fn let_else_patterns(o: ?Int, xs: [Int], pt: Point)
+    let Point { x, y: Some(z) } = pt else return
+    let [a, b] = xs else return
+    let Some(w) | None = o else return
+    let Some(v) as whole = o else return
+    let Some(_) = o else return
+    let [first, ...tail] = xs else return
+    let Wrapped((p, q)) = o else return

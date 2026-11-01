@@ -1,0 +1,24 @@
+// Source this parser accepts and the compiler refuses.  A recovering
+// parser says as much as the grammar allows and leaves the rest to the
+// checks; the compiler's parser stops here.
+
+struct Bare
+
+trait Marker
+
+impl Marker for Bare
+
+fn f(a: Int,)
+    g(1,)
+    let t = (1,)
+    let v = [1,]
+    let p = Point { x: 1, }
+
+enum Mixed
+    A
+
+fn trailing_commas(a: Vec<Int>,)
+    match a
+        [1,] => 0
+        Some(1,) => 1
+        Point { x, } => 2

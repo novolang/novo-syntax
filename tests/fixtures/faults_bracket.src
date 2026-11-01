@@ -1,0 +1,4 @@
+// An open bracket and an open brace that are never closed.
+
+fn a()
+    let v = [1, 2

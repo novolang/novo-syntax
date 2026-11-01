@@ -1,0 +1,19 @@
+// The `@when(cond)` marker: a line of its own that guards the declaration
+// under it.  The compiler reads it before `novo parse --ast` does, so
+// the reference dump cannot confirm this file; the golden is checked by
+// hand against SPEC.md section 9.6.
+
+@when(cfg.STATS)
+fn stats(used: Int) -> Int
+    used
+
+@when(not cfg.STATS)
+fn stats(used: Int) -> Int
+    0
+
+@when(a.b and c.d)
+const LIMIT = 1
+
+@when
+fn bare_annotation()
+    pass

@@ -1,0 +1,12 @@
+Program 1
+  Fn sized async=0 const=0 tparams=- params=4 ret=0 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+    Param a mut=0 default=0
+      TName Vec family
+    Param b mut=0 default=0
+      TName Deque family
+    Param c mut=0 default=0
+      TName String family
+    Param d mut=0 default=0
+      TName Map family
+    Body 1
+      Pass

@@ -1,0 +1,23 @@
+// dump_tool.nv — print the trees of the files named in a list, one path
+// per line, as indented text, for comparing with `novo parse --ast`.
+//
+//   novo run tests/dump_tool.nv -- LIST
+//
+// Each file is `=== <path>`, then its tree, then a `FAULT` line for each
+// fault the parse found.
+
+use std.str
+use std.fs
+use std.env
+use nsytoken
+use nsyparse
+use nsydump
+
+fn main() [io, fs]
+    let args = env.args()
+    let names = str.split(fs.read(args[1]) ?? "", "\n")
+    for name in names
+        if name != ""
+            println("=== ${name}")
+            let src = nsytoken.source(fs.read(name) ?? "")
+            print(nsydump.report(src, nsyparse.parse(src)))

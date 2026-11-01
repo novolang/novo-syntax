@@ -1,0 +1,914 @@
+Program 13
+  Fn bindings async=0 const=0 tparams=- params=0 ret=0 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+    Body 12
+      Let a mut=0 ty=0
+        Lit Int 1
+      Let b mut=1 ty=0
+        Lit Int 2
+      VarStmt c ty=0
+        Lit Int 3
+      Let d mut=0 ty=1
+        TName Int
+        Lit Int 4
+      VarStmt e ty=1
+        TName Float
+        Lit Float 5
+      Let _ mut=0 ty=0
+        Lit Int 6
+      LetTuple var=0 2
+        PVar x
+        PVar y
+        Tuple 2
+          Lit Int 1
+          Lit Int 2
+      LetTuple var=1 2
+        PVar p
+        PVar q
+        Tuple 2
+          Lit Int 3
+          Lit Int 4
+      Let f mut=0 ty=0
+        If branches=1
+          Cond
+            Binop >
+              Var a
+              Lit Int 0
+          Then 1
+            ExprStmt
+              Lit Int 1
+          Else
+            Body 1
+              ExprStmt
+                Lit Int 2
+      Let g mut=0 ty=0
+        Match 2
+          Var a
+          Arm guard=0
+            PLit Int 1
+            Body expr
+              Lit Str "one"
+          Arm guard=0
+            PWild
+            Body expr
+              Lit Str "many"
+      Let h mut=0 ty=0
+        Loop 1
+          Break v=1
+            Lit Int 1
+      Let i mut=0 ty=0
+        Lambda params=x parens=0 body=block
+          ExprStmt
+            Binop +
+              Var x
+              Lit Int 1
+  Fn assignments async=0 const=0 tparams=- params=1 ret=0 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+    Param xs mut=0 default=0
+      TList
+        TName Int
+    Body 19
+      VarStmt a ty=0
+        Lit Int 0
+      Assign =
+        Var a
+        Lit Int 1
+      Assign +=
+        Var a
+        Lit Int 1
+      Assign -=
+        Var a
+        Lit Int 1
+      Assign *=
+        Var a
+        Lit Int 2
+      Assign /=
+        Var a
+        Lit Int 2
+      Assign =
+        Var a
+        Binop %
+          Var a
+          Lit Int 3
+      Assign =
+        Var a
+        Binop &
+          Var a
+          Lit Int 1
+      Assign =
+        Var a
+        Binop |
+          Var a
+          Lit Int 2
+      Assign =
+        Var a
+        Binop ^
+          Var a
+          Lit Int 3
+      Assign =
+        Var a
+        Binop <<
+          Var a
+          Lit Int 1
+      Assign =
+        Var a
+        Binop >>
+          Var a
+          Lit Int 1
+      Assign =
+        Var a
+        Binop >>>
+          Var a
+          Lit Int 1
+      Assign =
+        Index
+          Var xs
+          Lit Int 0
+        Lit Int 5
+      Assign =
+        Field x
+          Var p
+        Lit Int 6
+      Assign =
+        Unop *
+          Var ptr
+        Lit Int 7
+      Assign =
+        Var a
+        If branches=1
+          Cond
+            Binop >
+              Var a
+              Lit Int 0
+          Then 1
+            ExprStmt
+              Lit Int 1
+          Else
+            Body 1
+              ExprStmt
+                Lit Int 0
+      Assign =
+        Var a
+        Match 2
+          Var a
+          Arm guard=0
+            PLit Int 0
+            Body expr
+              Lit Int 1
+          Arm guard=0
+            PWild
+            Body expr
+              Lit Int 2
+      Assign =
+        Var a
+        Loop 1
+          Break v=1
+            Lit Int 3
+  Fn jumps async=0 const=0 tparams=- params=1 ret=1 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+    Param xs mut=0 default=0
+      TList
+        TName Int
+    Ret
+      TName Int
+    Body 5
+      For ty=0
+        PVar x
+        Var xs
+        Body 3
+          ExprStmt
+            If branches=0
+              Cond
+                Binop ==
+                  Var x
+                  Lit Int 0
+              Then 1
+                Continue
+          ExprStmt
+            If branches=0
+              Cond
+                Binop >
+                  Var x
+                  Lit Int 100
+              Then 1
+                Break v=0
+          ExprStmt
+            If branches=0
+              Cond
+                Binop ==
+                  Var x
+                  Lit Int 50
+              Then 1
+                Return v=1
+                  Var x
+      While
+        Lit Bool 1
+        Body 1
+          Break v=0
+      ExprStmt
+        Loop 1
+          Return v=1
+            Lit Int 1
+      Pass
+      Return v=0
+  Fn loops async=0 const=0 tparams=- params=1 ret=0 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+    Param xs mut=0 default=0
+      TList
+        TName Int
+    Body 7
+      For ty=0
+        PVar x
+        Var xs
+        Body 1
+          Pass
+      For ty=0
+        PTuple 2
+          PVar a
+          PVar b
+        Var pairs
+        Body 1
+          Pass
+      For ty=1
+        PVar x
+        TName Int
+        Var xs
+        Body 1
+          Pass
+      For ty=0
+        PList 2
+          PVar a
+          PVar b
+        Var xs
+        Body 1
+          Pass
+      For ty=0
+        PStruct Point 2 rest=0
+          PField x short
+          PField y short
+        Var pts
+        Body 1
+          Pass
+      While
+        Binop <
+          Var a
+          Lit Int 10
+        Body 1
+          Assign +=
+            Var a
+            Lit Int 1
+      Let r mut=0 ty=0
+        Loop 1
+          Break v=1
+            Lit Int 9
+  Fn branches async=0 const=0 tparams=- params=1 ret=0 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+    Param n mut=0 default=0
+      TName Int
+    Body 6
+      ExprStmt
+        If branches=0
+          Cond
+            Binop >
+              Var n
+              Lit Int 0
+          Then 1
+            Pass
+      ExprStmt
+        If branches=1
+          Cond
+            Binop >
+              Var n
+              Lit Int 1
+          Then 1
+            Pass
+          Else
+            Body 1
+              Pass
+      ExprStmt
+        If branches=2
+          Cond
+            Binop >
+              Var n
+              Lit Int 2
+          Then 1
+            Pass
+          Branch elif=1
+            Cond
+              Binop >
+                Var n
+                Lit Int 1
+            Body 1
+              Pass
+          Else
+            Body 1
+              Pass
+      ExprStmt
+        If branches=2
+          Cond
+            Binop >
+              Var n
+              Lit Int 3
+          Then 1
+            Pass
+          Branch elif=0
+            Cond
+              Binop >
+                Var n
+                Lit Int 2
+            Body 1
+              Pass
+          Else
+            Body 1
+              Pass
+      ExprStmt
+        If branches=1
+          Cond
+            Binop >
+              Var n
+              Lit Int 4
+          Then 1
+            Pass
+          Else
+            Body 1
+              ExprStmt
+                If branches=0
+                  Cond
+                    Binop >
+                      Var n
+                      Lit Int 5
+                  Then 1
+                    Pass
+      ExprStmt
+        If branches=1
+          Cond
+            Binop >
+              Var n
+              Lit Int 6
+          Then 1
+            Pass
+          Branch elif=0
+            Cond
+              Binop >
+                Var n
+                Lit Int 7
+            Body 1
+              Pass
+  Fn binding_branches async=0 const=0 tparams=- params=1 ret=0 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+    Param o mut=0 default=0
+      TOpt
+        TName Int
+    Body 5
+      ExprStmt
+        If branches=0
+          CondBind var=0
+            PEnum Some 1 parens=1
+              PVar x
+            Var o
+          Then 1
+            Pass
+      ExprStmt
+        If branches=0
+          CondBind var=1
+            PEnum Some 1 parens=1
+              PVar y
+            Var o
+          Then 1
+            Assign +=
+              Var y
+              Lit Int 1
+      ExprStmt
+        If branches=1
+          CondBind var=0
+            PEnum Some 1 parens=1
+              PVar x
+            Var o
+          Then 1
+            Pass
+          Else
+            Body 1
+              Pass
+      ExprStmt
+        If branches=2
+          Cond
+            Binop >
+              Var n
+              Lit Int 0
+          Then 1
+            Pass
+          Branch elif=0
+            CondBind var=0
+              PEnum Some 1 parens=1
+                PVar z
+              Var o
+            Body 1
+              Pass
+          Else
+            Body 1
+              Pass
+      ExprStmt
+        If branches=0
+          CondBind var=0
+            POr 2
+              PEnum Some 1 parens=1
+                PVar a
+              PEnum None 0 parens=0
+            Var o
+          Then 1
+            Pass
+  Fn let_else async=0 const=0 tparams=- params=2 ret=0 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+    Param o mut=0 default=0
+      TOpt
+        TName Int
+    Param r mut=0 default=0
+      TGeneric Result 2
+        TName Int
+        TName Str
+    Body 11
+      LetElse var=0 inline=1
+        PEnum Some 1 parens=1
+          PVar x
+        Var o
+        Else 1
+          Return v=0
+      LetElse var=0 inline=1
+        PEnum Some 1 parens=1
+          PVar y
+        Var o
+        Else 1
+          Break v=0
+      LetElse var=0 inline=1
+        PEnum Some 1 parens=1
+          PVar z
+        Var o
+        Else 1
+          Continue
+      LetElse var=0 inline=1
+        PEnum Some 1 parens=1
+          PVar w
+        Var o
+        Else 1
+          ExprStmt
+            Call 1
+              Var die
+              Arg label=- var=0
+                Lit Str "none"
+      LetElse var=1 inline=0
+        PEnum Some 1 parens=1
+          PVar v
+        Var o
+        Else 1
+          Return v=0
+      LetElse var=0 inline=0
+        PEnum Ok 1 parens=1
+          PVar k
+        Var r
+        Else 2
+          ExprStmt
+            Call 1
+              Var println
+              Arg label=- var=0
+                Lit Str "bad"
+          Return v=0
+      LetElse var=0 inline=1
+        PTuple 2
+          PVar a
+          PVar b
+        Tuple 2
+        Var pair
+        Else 1
+          Return v=0
+      LetElse var=0 inline=1
+        PVar n
+        Var maybe
+        Else 1
+          Return v=0
+      LetElse var=0 inline=1
+        PStruct Point 2 rest=0
+          PField x short
+          PField y short
+        Tuple 2
+        Var pt
+        Else 1
+          Return v=0
+      LetElse var=0 inline=1
+        PCons 1 rest=t
+          PVar h
+        Tuple 2
+        Var xs
+        Else 1
+          Return v=0
+      LetElse var=0 inline=1
+        PEnum geo.Pt 1 parens=1
+          PVar u
+        Var g
+        Else 1
+          Return v=0
+  Fn matching async=0 const=0 tparams=- params=4 ret=0 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+    Param v mut=0 default=0
+      TName Shape
+    Param xs mut=0 default=0
+      TList
+        TName Int
+    Param t mut=0 default=0
+      TTuple 2
+        TName Int
+        TName Int
+    Param o mut=0 default=0
+      TOpt
+        TName Int
+    Body 6
+      ExprStmt
+        Match 8
+          Var v
+          Arm guard=0
+            PEnum Circle 1 parens=1
+              PVar r
+            Body expr
+              Var r
+          Arm guard=1
+            PEnum Rect 2 parens=1
+              PVar w
+              PVar h
+            Binop >
+              Var w
+              Var h
+            Body expr
+              Var w
+          Arm guard=0
+            PEnum Rect 2 parens=1
+              PVar w
+              PVar h
+            Body expr
+              Var h
+          Arm guard=0
+            PEnum Empty 0 parens=0
+            Body expr
+              Lit Int 0
+          Arm guard=0
+            PEnum Shape.Dot 0 parens=0
+            Body expr
+              Lit Int 1
+          Arm guard=0
+            PEnum shape.Named 1 parens=1
+              PVar n
+            Body expr
+              Var n
+          Arm guard=0
+            PEnum Unit 0 parens=1
+            Body expr
+              Lit Int 2
+          Arm guard=0
+            PEnum Wrapped 1 parens=1
+              PLit Unit
+            Body expr
+              Lit Int 3
+      ExprStmt
+        Match 7
+          Var xs
+          Arm guard=0
+            PList 0
+            Body expr
+              Lit Int 0
+          Arm guard=0
+            PList 1
+              PVar a
+            Body expr
+              Var a
+          Arm guard=0
+            PList 2
+              PVar a
+              PVar b
+            Body expr
+              Binop +
+                Var a
+                Var b
+          Arm guard=0
+            PCons 1 rest=rest
+              PVar a
+            Body expr
+              Var a
+          Arm guard=0
+            PCons 1 rest=_
+              PVar a
+            Body expr
+              Var a
+          Arm guard=0
+            PCons 0 rest=all
+            Body expr
+              Lit Int 1
+          Arm guard=0
+            PCons 0 rest=
+            Body expr
+              Lit Int 2
+      ExprStmt
+        Match 2
+          Var t
+          Arm guard=0
+            PTuple 2
+              PLit Int 0
+              PWild
+            Body expr
+              Lit Int 0
+          Arm guard=0
+            PAs pair
+              PTuple 2
+                PVar a
+                PVar b
+            Body expr
+              Var a
+      ExprStmt
+        Match 6
+          Var o
+          Arm guard=0
+            POr 3
+              PEnum Some 1 parens=1
+                PLit Int 1
+              PEnum Some 1 parens=1
+                PLit Int 2
+              PEnum None 0 parens=0
+            Body expr
+              Lit Int 1
+          Arm guard=0
+            PEnum Some 1 parens=1
+              PLit -Int 1
+            Body expr
+              Lit Int 2
+          Arm guard=0
+            PEnum Some 1 parens=1
+              PRange Int 0 Int 5 inc=0
+            Body expr
+              Lit Int 3
+          Arm guard=0
+            PEnum Some 1 parens=1
+              PRange Hex 16 Hex 32 inc=1
+            Body expr
+              Lit Int 4
+          Arm guard=0
+            PEnum Some 1 parens=1
+              PRange -Int 5 -Int 1 inc=0
+            Body expr
+              Lit Int 5
+          Arm guard=0
+            PEnum None 0 parens=0
+            Body expr
+              Lit Int 6
+      ExprStmt
+        Match 12
+          Var n
+          Arm guard=0
+            PLit -Int64 -9223372036854775808
+            Body expr
+              Lit Int 0
+          Arm guard=0
+            PLit Float 1.5
+            Body expr
+              Lit Int 1
+          Arm guard=0
+            PLit -Float 2.5
+            Body expr
+              Lit Int 2
+          Arm guard=0
+            PLit Str "text"
+            Body expr
+              Lit Int 3
+          Arm guard=0
+            PLit Bool 1
+            Body expr
+              Lit Int 4
+          Arm guard=0
+            PLit Bool 0
+            Body expr
+              Lit Int 5
+          Arm guard=0
+            PLit Null
+            Body expr
+              Lit Int 6
+          Arm guard=0
+            PLit Hex 127
+            Body expr
+              Lit Int 7
+          Arm guard=0
+            PStruct Point 2 rest=0
+              PField x short
+              PField y
+                PLit Int 0
+            Body expr
+              Lit Int 8
+          Arm guard=0
+            PStruct Point 1 rest=1
+              PField x short
+            Body expr
+              Lit Int 9
+          Arm guard=0
+            PStruct Point 0 rest=0
+            Body expr
+              Lit Int 10
+          Arm guard=0
+            PVar z
+            Body expr
+              Lit Int 11
+      ExprStmt
+        Match 12
+          Var n
+          Arm guard=0
+            PLit Int 1
+            Body stmt
+              Return v=1
+                Lit Int 1
+          Arm guard=0
+            PLit Int 2
+            Body stmt
+              Return v=0
+          Arm guard=0
+            PLit Int 3
+            Body stmt
+              Break v=1
+                Lit Int 4
+          Arm guard=0
+            PLit Int 4
+            Body stmt
+              Break v=0
+          Arm guard=0
+            PLit Int 5
+            Body stmt
+              Continue
+          Arm guard=0
+            PLit Int 6
+            Body stmt
+              Assign +=
+                Var count
+                Lit Int 1
+          Arm guard=0
+            PLit Int 7
+            Body stmt
+              Assign =
+                Var count
+                Lit Int 2
+          Arm guard=0
+            PLit Int 8
+            Body block 2
+              Pass
+              Pass
+          Arm guard=0
+            PLit Int 9
+            Body expr
+              Match 2
+                Var inner
+                Arm guard=0
+                  PLit Int 0
+                  Body expr
+                    Call 0
+                      Var noop
+                Arm guard=0
+                  PWild
+                  Body expr
+                    Call 0
+                      Var noop
+          Arm guard=0
+            PLit Int 10
+            Body expr
+              If branches=0
+                Cond
+                  Var a
+                Then 1
+                  Pass
+          Arm guard=0
+            PLit Int 11
+            Body expr
+              Ternary elifs=0
+                Var a
+                Lit Int 1
+                Lit Int 2
+          Arm guard=0
+            PWild
+            Body expr
+              Call 0
+                Var noop
+  Fn blocks async=0 const=0 tparams=- params=0 ret=0 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+    Body 4
+      System 1
+        Pass
+      Lit Bool 1
+      Wrapping 1
+        Let a mut=0 ty=0
+          Lit Int 1
+      Discharge effs=io effw=1
+        Body 1
+          Pass
+      Discharge effs=io,hw effw=1
+        Body 1
+          Pass
+  Fn nested async=0 const=0 tparams=- params=0 ret=0 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+    Body 3
+      DeclStmt
+        Fn inner async=0 const=0 tparams=- params=1 ret=1 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+          Param x mut=0 default=0
+            TName Int
+          Ret
+            TName Int
+          Body 1
+            ExprStmt
+              Var x
+      DeclStmt
+        Struct Local tparams=- fields=1 annots=0 pub=0
+          SDField a mut=0 endian=none default=0
+            TName Int
+      DeclStmt
+        Enum Mode tparams=- variants=2 annots=0 pub=0
+          Variant On 0
+          Variant Off 0
+  Fn returning_lambdas async=0 const=0 tparams=- params=0 ret=1 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+    Ret
+      TFn 1 effs=- effw=0
+        TName Int
+        TName Int
+    Body 1
+      Return v=1
+        Lambda params=x parens=0 body=block
+          ExprStmt
+            Binop +
+              Var x
+              Lit Int 1
+  Fn expression_statements async=0 const=0 tparams=- params=0 ret=0 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+    Body 5
+      ExprStmt
+        Call 0
+          Var call
+      ExprStmt
+        Call 0
+          Field c
+            Field b
+              Var a
+      ExprStmt
+        SafeField y
+          Var x
+      ExprStmt
+        Binop +
+          Var a
+          Var b
+      ExprStmt
+        Lambda params=n parens=0 body=block
+          Pass
+  Fn let_else_patterns async=0 const=0 tparams=- params=3 ret=0 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+    Param o mut=0 default=0
+      TOpt
+        TName Int
+    Param xs mut=0 default=0
+      TList
+        TName Int
+    Param pt mut=0 default=0
+      TName Point
+    Body 7
+      LetElse var=0 inline=1
+        PStruct Point 2 rest=0
+          PField x short
+          PField y
+            PEnum Some 1 parens=1
+              PVar z
+        Tuple 2
+        Var pt
+        Else 1
+          Return v=0
+      LetElse var=0 inline=1
+        PList 2
+          PVar a
+          PVar b
+        Tuple 2
+        Var xs
+        Else 1
+          Return v=0
+      LetElse var=0 inline=1
+        POr 2
+          PEnum Some 1 parens=1
+            PVar w
+          PEnum None 0 parens=0
+        Var o
+        Else 1
+          Return v=0
+      LetElse var=0 inline=1
+        PAs whole
+          PEnum Some 1 parens=1
+            PVar v
+        Tuple 2
+        Var o
+        Else 1
+          Return v=0
+      LetElse var=0 inline=1
+        PEnum Some 1 parens=1
+          PWild
+        Lit Unit
+        Var o
+        Else 1
+          Return v=0
+      LetElse var=0 inline=1
+        PCons 1 rest=tail
+          PVar first
+        Tuple 2
+        Var xs
+        Else 1
+          Return v=0
+      LetElse var=0 inline=1
+        PEnum Wrapped 1 parens=1
+          PTuple 2
+            PVar p
+            PVar q
+        Tuple 2
+        Var o
+        Else 1
+          Return v=0

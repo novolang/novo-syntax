@@ -8,11 +8,11 @@ package opens a file. Source arrives as a string the caller already holds,
 and every answer is a value.
 
 The package is being built in layers. The lexer and the types it produces are
-in this release: `nsytoken` and `nsylex`, and the syntax tree's types and the
-functions on them: `nsyast`. The parser, the visitor, the printer, name
-resolution, the per-function effect rows and the editor queries are **NOT
-IMPLEMENTED**: their declarations are kept in `planned/` and are not part of
-the package.
+in this release: `nsytoken` and `nsylex`. So are the syntax tree's types and
+the functions on them, `nsyast`; the parser, `nsyparse`; and a text form of the
+tree, `nsydump`. The visitor, the printer, name resolution, the per-function
+effect rows and the editor queries are **NOT IMPLEMENTED**: their declarations
+are kept in `planned/` and are not part of the package.
 
 ## What it is
 
@@ -28,6 +28,18 @@ INDENT when a block opens and a DEDENT when it closes. It also suppresses
 newlines inside brackets, allows a block lambda to escape that suppression, and
 continues a line that begins with an operator. Those rules are what the
 language's layout is.
+
+A **parser** turns the tokens into a tree. It reads the whole grammar, the
+embedded declarations (`register`, `memory_map`, `bsp` and the others) included,
+and it never answers "no tree". A file being typed is broken most of the time it
+is looked at, so a fault is recorded, the statement or declaration it broke
+becomes an error node covering the lines that were skipped, and parsing goes on
+at the next line. The result is the tree and the list of faults.
+
+The tree is the program **as written**. The compiler's own tree is lowered:
+`let (a, b) = e` arrives in it as a temporary and two field reads, `if let` as a
+two-arm `match`, and `a <<= b` as `a = a << b`. A formatter or an outline
+cannot work from that, so here each of those has a node of its own.
 
 **Trivia** are comments and runs of blank lines. In this package they are
 tokens, in source order, with spans, rather than being skipped. A lexical
@@ -59,6 +71,21 @@ fn main() [io]
             println("${nsytoken.kind_name(t.kind)} ${nsytoken.slice(src, t.span)}")
 ```
 
+The parser takes the same source and answers the tree:
+
+```novo
+use nsytoken
+use nsyparse
+use nsyast
+
+fn main() [io]
+    let src = nsytoken.source("pub fn add(a: Int, b: Int) -> Int\n    a + b\n")
+    let result = nsyparse.parse(src)
+    for d in result.tree.decls
+        println("${nsyast.decl_kind_name(d)} ${nsyast.decl_name(d)}")
+    println("clean: ${nsyparse.is_clean(result)}")
+```
+
 Build and test with `novo pkg build` and `novo test tests`.
 
 ## What the package contains
@@ -67,6 +94,8 @@ Build and test with `novo pkg build` and `novo test tests`.
 | --- | --- |
 | `nsytoken` | The span, the source with its line table, the keyword and punctuation tables, the trivia kinds, the lexical faults, the token itself, and the decoders for string escapes. |
 | `nsylex` | The lexer as a value. Feed it bytes and drain the tokens they completed, or lex a whole file in one call. |
+| `nsyparse` | The parser: `parse` for a source, `parse_tokens` for a stream the caller already has, `parse_expr`, `parse_type` and `parse_hole` for one construct, the faults it records, and the recovery points an editor re-parses from. |
+| `nsydump` | The tree as indented text in the line format of `novo parse --ast`, for tests and for comparing with the compiler. |
 | `nsyast` | The syntax tree as types, with a span on every node. It records the program as written, so `let (a, b) = e`, `if let` and `a <<= b` have nodes of their own. Beside the types: the effect words, the operator spellings and binding levels, the key an impl is filed under, and the accessors that answer one fact about any declaration. |
 
 ## How to choose an entry point
@@ -86,6 +115,20 @@ chunk may continue it: `b` may become `b2`, `>` may become `>>`, and a string
 may close. Such a token waits in the lexer's `carry` until more input arrives
 or `finish` says none will. Feeding a file in any pieces answers the same
 tokens, with the same absolute spans, as lexing it whole.
+
+**A tool that reads a file calls `nsyparse.parse`.** It lexes, parses, and
+answers an `NsyParseResult`: the `tree` and the `faults`. `nsyparse.is_clean`
+says there was none. A caller that holds the tokens already, because it edits a
+file and re-lexes part of it, calls `parse_tokens` and passes them with the
+trivia in.
+
+**A tool that wants one construct calls `parse_expr` or `parse_type`**, with the
+tokens of just that text. `parse_hole` reads the expression inside an
+interpolation from the tokens the lexer already holds for it.
+
+**A tool that shows a fault calls `nsyparse.fault_message`** for a one-line
+description. A fault names the token the parser was at, and `resumed_at` is the
+span of source that was skipped to get back to a place parsing could continue.
 
 ## The rules a user needs
 
@@ -119,10 +162,31 @@ tokens, with the same absolute spans, as lexing it whole.
    The compiler's token dump joins them into one token named FAMILY_OPEN. Here
    the two tokens touch, and a parser joins them by their spans.
 
+10. **A parse never answers no tree.** A fault is recorded, an error node
+    (`NsyExError`, `NsyStError`, `NsyDcError`, `NsyPaError`, `NsyTyError`)
+    stands where the construct was, and the faults carry what went wrong. An
+    error node carries nothing: the fault list is the one place that says why.
+11. **The tree is the written form.** `NsyStLetTuple`, `NsyStLetElse`,
+    `NsyCondBind`, `NsyExTernary` (the one-line `if`), `NsyExParen` and the
+    compound assignment operators are nodes, where the compiler's tree has
+    lowered them. The keyword spelling of `and` and `&&`, `or` and `||`, and
+    `not` and `!`, is read from the node's span.
+12. **A missing effect clause and an empty one are different.** `NsyEffects`
+    says whether the brackets were written, because `fn go() []` asserts the
+    function is pure and `fn go()` asks for inference.
+13. **A comparison is not associative, as in the compiler.** `a < b < c` is a
+    fault, and so is `a .. b .. c`.
+
 ## What is not included
 
-- **A parser, a visitor, a printer, name resolution, effect rows and editor
-  queries.** These are **NOT IMPLEMENTED**. Their declarations are in
+- **A visitor, a printer, name resolution, effect rows and editor queries.**
+  These are **NOT IMPLEMENTED**.
+- **The checks the compiler makes inside its grammar actions.** A struct with no
+  fields, a member whose default is written twice, a board device line with the
+  wrong words, and the sizes of an embedded declaration are accepted here. They
+  are for a checker, and the parser reads more than the compiler's does: a
+  trailing comma is accepted in every bracketed list, and a declaration without
+  its block is a declaration. Their declarations are in
   `planned/src` and their tests in `planned/tests`.
 - **Blank lines inside brackets.** A newline inside a bracket is suppressed, so
   a blank line there is not reported as trivia. A comment there is.
@@ -155,6 +219,7 @@ novo test tests/nsytoken_edge_tests.nv   # every punctuation, escape and string 
 novo test tests/nsylex_tests.nv          # the layout contract, and the lexer as a value
 novo test tests/nsylex_edge_tests.nv     # numbers, strings, comments, faults, pieces, re-lexing
 novo test tests/nsyast_tests.nv          # the tree's functions, over values built by hand
+novo test tests/nsyparse_tests.nv        # the parser, against fixtures with golden trees
 ```
 
 The vectors in the first and third suites are the reference front end's own. The
@@ -164,6 +229,14 @@ assertions are the ones the differential harness already makes against the
 compiler, restated over this package's stream with the trivia filtered out. The
 token stream was also compared name for name with `novo parse --tokens` over the
 repository's `.nv` files, whole and fed in seven-byte pieces.
+
+Each fixture under `tests/fixtures` is a source file (`.src`) with a `.golden`
+beside it: the text `nsydump` makes of its tree, then a line for each fault.
+`bash tests/golden.sh NAME` rewrites one. The fixtures the compiler accepts were
+compared with `novo parse --ast`, and so was the rest of the repository:
+`python3 tests/diff_corpus.py LIST` compares, for each file in the list, the
+declarations in order (each by its word and name) and the count of each
+expression and statement word the compiler's lowering leaves alone.
 
 ## Licence
 

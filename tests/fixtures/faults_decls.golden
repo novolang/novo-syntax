@@ -1,0 +1,99 @@
+Program 38
+  Fn  async=0 const=0 tparams=- params=1 ret=0 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+    Param x mut=0 default=0
+      TError
+    Body 1
+      StmtError
+  Fn ok1 async=0 const=0 tparams=- params=0 ret=0 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+    Body 1
+      Pass
+  Struct  tparams=- fields=0 annots=0 pub=0
+  Struct S2 tparams=- fields=1 annots=0 pub=0
+    SDField b mut=0 endian=none default=0
+      TName Int
+  Enum  tparams=- variants=0 annots=0 pub=0
+  Enum E2 tparams=- variants=1 annots=0 pub=0
+    Variant B 0
+  Trait  tparams=- effparams=- bounds=- assoc=0 members=0 annots=0 pub=0
+  Trait T2 tparams=- effparams=- bounds=- assoc=0 members=1 annots=0 pub=0
+    Sig y async=0 params=1 ret=0 effs=- effw=0
+      Param self mut=0 default=0
+        TName Self
+  DeclError
+  DeclError
+  Impl trait=Y for=Z targs=0 effs=- effw=0 assoc=0 fns=2 pass=0
+    Fn  async=0 const=0 tparams=- params=1 ret=0 ro=0 effs=- effw=0 annots=0 pub=0 body=0
+      Param  mut=0 default=0
+        TError
+    Fn m async=0 const=0 tparams=- params=1 ret=0 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+      Param self mut=0 default=0
+        TName Self
+      Body 1
+        Pass
+  DeclError
+  DeclError
+  DeclError
+  DeclError
+  DeclError
+  DeclError
+  DeclError
+  DeclError
+  DeclError
+  DeclError
+  DeclError
+  DeclError
+  DeclError
+  DeclError
+  DeclError
+  DeclError
+  TopStmt
+    ExprStmt
+      Var x
+  DeclError
+  DeclError
+  DeclError
+  DeclError
+  DeclError
+  Impl trait=X for=Y targs=0 effs=- effw=0 assoc=0 fns=0 pass=1
+  DeclError
+  DeclError
+  Fn n async=0 const=0 tparams=- params=0 ret=0 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+    Body 1
+      Pass
+  Fn ok2 async=0 const=0 tparams=- params=0 ret=0 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+    Body 1
+      Pass
+FAULT 3:3 expected a name
+FAULT 3:5 expected `:`
+FAULT 9:6 expected a name
+FAULT 13:4 expected a name
+FAULT 16:4 expected a name
+FAULT 20:4 expected a name
+FAULT 23:5 expected a name
+FAULT 27:6 expected a name
+FAULT 30:4 expected a name
+FAULT 33:10 expected a type
+FAULT 37:4 expected `fn`
+FAULT 41:3 expected a name
+FAULT 42:6 expected a name
+FAULT 44:5 expected a name
+FAULT 45:7 expected `=`
+FAULT 46:10 expected an expression
+FAULT 47:5 expected a name
+FAULT 48:7 expected `=`
+FAULT 49:10 expected a type
+FAULT 50:0 expected `alias` to declare a type alias
+FAULT 52:8 expected `:`
+FAULT 53:16 expected a number
+FAULT 54:12 expected `u8`
+FAULT 56:10 expected a name
+FAULT 57:1 expected a name
+FAULT 59:0 expected `alias` to declare a type alias
+FAULT 61:0 expected a declaration that takes annotations
+FAULT 63:3 expected a declaration that can be `pub`
+FAULT 64:4 expected a declaration that can be `pub`
+FAULT 66:4 expected a declaration that can be `pub`
+FAULT 68:4 expected a declaration that takes annotations
+FAULT 70:0 expected a declaration that takes annotations
+FAULT 73:6 expected `fn` after annotations on a `const`
+FAULT 74:5 expected a name

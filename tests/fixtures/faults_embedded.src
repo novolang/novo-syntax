@@ -1,0 +1,90 @@
+// Broken embedded declarations.
+
+error_kind
+error_kind E1
+error_kind E2
+    A
+    B code: 5
+    C code "x"
+
+state_machine
+state_machine M1
+state_machine M2
+    states
+        A
+    events
+        E
+    transitions
+        (A) => A
+        (A, E) A
+        junk
+state_machine M3
+    events
+        E
+
+register
+register R1 at
+register R2 at 0x1 : u12
+register R3 at 0x1 : u8
+    field x
+    field y : z
+    bogus
+register R4[x] at 0x1 : u8
+register R5[2] at 0x1 : u8
+
+peripheral
+peripheral P1 at
+peripheral P2 at 0x0
+peripheral P3 at 0x0
+    notregister
+peripheral type
+peripheral type P4
+
+memory_map
+memory_map M1
+memory_map M2
+    junk
+    region R at 0x0
+    region R at 0x0 size
+    entry_point
+    section
+    section .x
+    section .x in
+    section .x in R unknown
+    section x in R
+
+vector_table
+vector_table v1
+vector_table v2 at
+    irqs
+    irqs x
+    irqs from
+    irqs from bsp
+    slot
+
+bsp
+bsp B1
+bsp B2
+    unknown
+    chip 1.5
+    irq
+    irq x
+    irq x vector
+    board
+    board
+        1
+        led 1 +
+    peripheral
+    memory_map
+    stray "x" 1
+prompt
+prompt P1
+prompt P3(x: Int)
+prompt P4: Base
+prompt P5: Base
+    junk "x"
+    1
+prompt P6(x: Int) = 5
+
+fn tail()
+    pass

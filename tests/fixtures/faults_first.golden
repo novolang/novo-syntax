@@ -1,0 +1,8 @@
+Program 2
+  TopStmt
+    ExprStmt
+      Var oops
+  Fn a async=0 const=0 tparams=- params=0 ret=0 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+    Body 1
+      Pass
+FAULT 2:0 unbalanced bracket

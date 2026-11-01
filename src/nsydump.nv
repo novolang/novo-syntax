@@ -1,0 +1,887 @@
+// nsydump.nv — a tree as indented text, one node per line, no spans.
+//
+// The text is the line format of the compiler's own `novo parse --ast`:
+// one node per line, two spaces of indent per level, the node's scalars on
+// its line.  Where the compiler has a node, the word is the compiler's
+// (`Fn`, `Param`, `Call`, `Lit`, `TName`), so a line of this dump and a
+// line of the compiler's are the same line and a tool can diff the two.
+// Where the compiler lowers a form into others, this dump says what was
+// written (`LetTuple`, `LetElse`, `CondBind`, `Paren`) and, for the few
+// lowerings that change a count a comparison reads, also prints the
+// lowered nodes: a compound assignment `a %= b` prints as the compiler's
+// `a = a % b`, a `wrapping` block prints the `Lit Bool 1` of its `if true`,
+// and `-` over the bare 2^63 prints the one literal the compiler folds it
+// into.
+//
+// The test suites compare trees by this text, and `tests/diff_corpus.py`
+// compares it with the compiler's over a corpus.
+
+use std.str
+use std.list
+use nsytoken
+use nsyast
+use nsyparse
+
+struct D
+    src: NsySource
+    buf: Int
+
+fn ln(d: D, depth: Int, text: Str)
+    var k = 0
+    while k < depth
+        let _ = str.builder_append(d.buf, "  ")
+        k = k + 1
+    let _ = str.builder_append(d.buf, text)
+    let _ = str.builder_append(d.buf, "\n")
+
+fn b01(v: Bool) -> Str
+    if v
+        return "1"
+    "0"
+
+fn opt_name(s: ?Str) -> Str
+    s ?? "-"
+
+fn unqualified(s: Str) -> Str
+    let parts = str.split(s, ".")
+    parts[list.len(parts) - 1]
+
+fn dash(s: Str) -> Str
+    if s == ""
+        return "-"
+    s
+
+fn names(xs: [Str]) -> Str
+    if list.len(xs) == 0
+        return "-"
+    list.join(xs, ",")
+
+fn esc(s: Str) -> Str
+    let buf = str.builder_new()
+    var i = 0
+    while i < str.len(s)
+        let c = str.byte_at_or(s, i, 0)
+        if c == '\\'
+            let _ = str.builder_append(buf, "\\\\")
+        else if c == '\n'
+            let _ = str.builder_append(buf, "\\n")
+        else if c == '\r'
+            let _ = str.builder_append(buf, "\\r")
+        else if c == '\t'
+            let _ = str.builder_append(buf, "\\t")
+        else if c < 32 or c >= 127
+            let _ = str.builder_append(buf, "\\x" + hex2(c))
+        else
+            let _ = str.builder_append(buf, str.slice(s, i, i + 1))
+        i = i + 1
+    let out = str.builder_to_str(buf)
+    str.builder_drop(buf)
+    out
+
+fn hex2(c: Int) -> Str
+    let digits = "0123456789ABCDEF"
+    str.slice(digits, c / 16, c / 16 + 1) + str.slice(digits, c % 16, c % 16 + 1)
+
+fn int_word(r: NsyRadix) -> Str
+    if r == NsyRadixHex
+        return "Hex "
+    "Int "
+
+// The text of a literal as the compiler prints it: `Int 5`, `Hex 255`,
+// `Str "x"`, `Bool 1`, `Null`, `Unit`.
+pub fn lit_line(l: NsyLit) -> Str
+    match l.kind
+        NsyLitInt(v, r) => int_word(r) + str.from_int(v)
+        NsyLitIntMin    => "Int64 -9223372036854775808"
+        NsyLitFloat(v)  => "Float " + str.from_float_precise(v)
+        NsyLitStr(v, f) => "Str \"" + esc(v) + "\""
+        NsyLitChar(v)   => "Int " + str.from_int(v)
+        NsyLitBool(v)   => "Bool " + b01(v)
+        NsyLitNull      => "Null"
+        NsyLitUnit      => "Unit"
+
+// A whole file as text: `Program n`, then each declaration.
+pub fn dump_tree(src: NsySource, tree: NsyTree) -> Str
+    let d = D { src: src, buf: str.builder_new() }
+    ln(d, 0, "Program " + str.from_int(list.len(tree.decls)))
+    for dc in tree.decls
+        decl(d, 1, dc)
+    let out = str.builder_to_str(d.buf)
+    str.builder_drop(d.buf)
+    out
+
+// One expression as text.
+pub fn dump_expr(src: NsySource, e: NsyExpr) -> Str
+    let d = D { src: src, buf: str.builder_new() }
+    expr(d, 0, e)
+    let out = str.builder_to_str(d.buf)
+    str.builder_drop(d.buf)
+    out
+
+// One written type as text.
+pub fn dump_type(src: NsySource, t: NsyType) -> Str
+    let d = D { src: src, buf: str.builder_new() }
+    ty(d, 0, t)
+    let out = str.builder_to_str(d.buf)
+    str.builder_drop(d.buf)
+    out
+
+// One pattern as text.
+pub fn dump_pat(src: NsySource, p: NsyPat) -> Str
+    let d = D { src: src, buf: str.builder_new() }
+    pat(d, 0, p)
+    let out = str.builder_to_str(d.buf)
+    str.builder_drop(d.buf)
+    out
+
+fn effects(e: NsyEffects) -> Str
+    var wl: [Str] = []
+    for l in e.labels
+        list.push(wl, nsyast.effect_text(l))
+    "effs=" + names(wl) + " effw=" + b01(e.written)
+
+// ── types ───────────────────────────────────────────────────────────
+
+fn ty(d: D, depth: Int, t: NsyType)
+    match t.kind
+        NsyTyName(n)              => ln(d, depth, "TName " + n)
+        NsyTyList(e)              =>
+            ln(d, depth, "TList")
+            ty(d, depth + 1, e)
+        NsyTyArray(e, len)        =>
+            ln(d, depth, "TArray " + lit_line(len))
+            ty(d, depth + 1, e)
+        NsyTyTuple(ps)            =>
+            if list.len(ps) == 0
+                ln(d, depth, "TName Unit")
+                return
+            ln(d, depth, "TTuple " + str.from_int(list.len(ps)))
+            for q in ps
+                ty(d, depth + 1, q)
+        NsyTyOpt(e)               =>
+            ln(d, depth, "TOpt")
+            ty(d, depth + 1, e)
+        NsyTyGeneric(n, args)     =>
+            ln(d, depth, "TGeneric " + n + " " + str.from_int(list.len(args)))
+            for q in args
+                ty(d, depth + 1, q)
+        NsyTyFamily(h, args, cap) =>
+            ln(d, depth, "TName " + h + " family")
+        NsyTyFn(ps, ret, eff)     =>
+            ln(d, depth, "TFn " + str.from_int(list.len(ps)) + " " + effects(eff))
+            for q in ps
+                ty(d, depth + 1, q)
+            ty(d, depth + 1, ret)
+        NsyTyWeak(e)              =>
+            ln(d, depth, "TWeak")
+            ty(d, depth + 1, e)
+        NsyTyDyn(e)               =>
+            ln(d, depth, "TDyn")
+            ty(d, depth + 1, e)
+        NsyTyPtr(e, c)            =>
+            ln(d, depth, "TPtr const=" + b01(c))
+            ty(d, depth + 1, e)
+        NsyTyParen(e)             =>
+            ty(d, depth, e)
+        NsyTyError                => ln(d, depth, "TError")
+
+fn opt_ty(d: D, depth: Int, t: ?NsyType)
+    match t
+        Some(x) => ty(d, depth, x)
+        None    => ()
+
+// ── patterns ────────────────────────────────────────────────────────
+
+fn neg(b: Bool) -> Str
+    if b
+        return "-"
+    ""
+
+fn pat(d: D, depth: Int, p: NsyPat)
+    match p.kind
+        NsyPaWild                        => ln(d, depth, "PWild")
+        NsyPaLit(l, n)                   => ln(d, depth, "PLit " + neg(n) + lit_line(l))
+        NsyPaVar(n)                      => ln(d, depth, "PVar " + n)
+        NsyPaEnum(n, args, pr)           =>
+            ln(d, depth, "PEnum " + n + " " + str.from_int(list.len(args)) + " parens=" + b01(pr))
+            for q in args
+                pat(d, depth + 1, q)
+        NsyPaStruct(n, fs, rest)         =>
+            ln(d, depth, "PStruct " + n + " " + str.from_int(list.len(fs)) + " rest=" + b01(rest))
+            for f in fs
+                match f.pat
+                    Some(q) =>
+                        ln(d, depth + 1, "PField " + f.name)
+                        pat(d, depth + 2, q)
+                    None    => ln(d, depth + 1, "PField " + f.name + " short")
+        NsyPaRange(lo, ln_, hi, hn, inc) =>
+            ln(d,
+                depth,
+                "PRange " + neg(ln_) + lit_line(lo) + " " + neg(hn) + lit_line(hi) + " inc=" + b01(inc))
+        NsyPaTuple(ps)                   =>
+            ln(d, depth, "PTuple " + str.from_int(list.len(ps)))
+            for q in ps
+                pat(d, depth + 1, q)
+        NsyPaList(ps)                    =>
+            ln(d, depth, "PList " + str.from_int(list.len(ps)))
+            for q in ps
+                pat(d, depth + 1, q)
+        NsyPaAs(q, n)                    =>
+            ln(d, depth, "PAs " + n)
+            pat(d, depth + 1, q)
+        NsyPaOr(ps)                      =>
+            ln(d, depth, "POr " + str.from_int(list.len(ps)))
+            for q in ps
+                pat(d, depth + 1, q)
+        NsyPaCons(hs, rest)              =>
+            ln(d, depth, "PCons " + str.from_int(list.len(hs)) + " rest=" + rest)
+            for q in hs
+                pat(d, depth + 1, q)
+        NsyPaError                       => ln(d, depth, "PError")
+
+// ── expressions ─────────────────────────────────────────────────────
+
+fn cond(d: D, depth: Int, c: NsyCondition)
+    match c
+        NsyCondExpr(e)       =>
+            ln(d, depth, "Cond")
+            expr(d, depth + 1, e)
+        NsyCondBind(v, p, s) =>
+            ln(d, depth, "CondBind var=" + b01(v))
+            pat(d, depth + 1, p)
+            expr(d, depth + 1, s)
+
+fn expr(d: D, depth: Int, e: NsyExpr)
+    match e.kind
+        NsyExLit(l)               => ln(d, depth, "Lit " + lit_line(l))
+        NsyExVar(n)               => ln(d, depth, "Var " + n)
+        NsyExCall(c, args)        =>
+            ln(d, depth, "Call " + str.from_int(list.len(args)))
+            expr(d, depth + 1, c)
+            for a in args
+                ln(d, depth + 1, "Arg label=" + opt_name(a.label) + " var=" + b01(a.is_var))
+                expr(d, depth + 2, a.value)
+        NsyExField(r, n)          =>
+            ln(d, depth, "Field " + n)
+            expr(d, depth + 1, r)
+        NsyExSafeField(r, n)      =>
+            ln(d, depth, "SafeField " + n)
+            expr(d, depth + 1, r)
+        NsyExIndex(r, i)          =>
+            ln(d, depth, "Index")
+            expr(d, depth + 1, r)
+            expr(d, depth + 1, i)
+        NsyExSlice(r, lo, hi, st) =>
+            ln(d,
+                depth,
+                "Slice lo=" + b01(lo != None) + " hi=" + b01(hi != None) + " step=" + b01(st != None))
+            expr(d, depth + 1, r)
+            opt_expr(d, depth + 1, lo)
+            opt_expr(d, depth + 1, hi)
+            opt_expr(d, depth + 1, st)
+        NsyExBinop(op, l, r)      =>
+            ln(d, depth, "Binop " + nsyast.binop_text(op))
+            expr(d, depth + 1, l)
+            expr(d, depth + 1, r)
+        NsyExUnop(op, x)          =>
+            if folds_to_min(op, x)
+                ln(d, depth, "Lit Int64 -9223372036854775808")
+                return
+            ln(d, depth, "Unop " + str.trim(nsyast.unop_text(op)))
+            expr(d, depth + 1, x)
+        NsyExPipe(l, r)           =>
+            ln(d, depth, "Pipe")
+            expr(d, depth + 1, l)
+            expr(d, depth + 1, r)
+        NsyExNullCoalesce(l, r)   =>
+            ln(d, depth, "NullCoal")
+            expr(d, depth + 1, l)
+            expr(d, depth + 1, r)
+        NsyExBang(x)              =>
+            ln(d, depth, "Bang")
+            expr(d, depth + 1, x)
+        NsyExTuple(ps)            =>
+            ln(d, depth, "Tuple " + str.from_int(list.len(ps)))
+            for q in ps
+                expr(d, depth + 1, q)
+        NsyExList(ps)             =>
+            ln(d, depth, "ListLit " + str.from_int(list.len(ps)))
+            for q in ps
+                expr(d, depth + 1, q)
+        NsyExSplice(x)            =>
+            ln(d, depth, "Unop ...")
+            expr(d, depth + 1, x)
+        NsyExStruct(n, fs)        =>
+            ln(d, depth, "StructLit " + n + " " + str.from_int(list.len(fs)))
+            for f in fs
+                ln(d, depth + 1, "SField " + f.name)
+                expr(d, depth + 2, f.value)
+        NsyExLambda(lam)          =>
+            lambda(d, depth, lam)
+        NsyExTernary(t)           =>
+            ln(d, depth, "Ternary elifs=" + str.from_int(list.len(t.elifs)))
+            expr(d, depth + 1, t.cond)
+            expr(d, depth + 1, t.then_value)
+            for a in t.elifs
+                ln(d, depth + 1, "Elif")
+                expr(d, depth + 2, a.cond)
+                expr(d, depth + 2, a.value)
+            expr(d, depth + 1, t.else_value)
+        NsyExIf(n)                =>
+            ln(d, depth, "If branches=" + str.from_int(list.len(n.branches)))
+            cond(d, depth + 1, n.cond)
+            body(d, depth + 1, "Then", n.then_body)
+            for b in n.branches
+                match b.cond
+                    Some(c) =>
+                        ln(d, depth + 1, "Branch elif=" + b01(b.elif_word))
+                        cond(d, depth + 2, c)
+                    None    => ln(d, depth + 1, "Else")
+                body(d, depth + 2, "Body", b.body)
+        NsyExMatch(n)             =>
+            match_node(d, depth, n)
+        NsyExAwait(x)             =>
+            ln(d, depth, "Await")
+            expr(d, depth + 1, x)
+        NsyExLoop(b)              =>
+            ln(d, depth, "Loop " + str.from_int(list.len(b)))
+            stmts(d, depth + 1, b)
+        NsyExCast(x, t)           =>
+            ln(d, depth, "Cast")
+            expr(d, depth + 1, x)
+            ty(d, depth + 1, t)
+        NsyExInterp(parts, form)  =>
+            ln(d, depth, "Interp " + str.from_int(list.len(parts)))
+            for q in parts
+                match q
+                    NsyIpLit(t, sp)     => ln(d, depth + 1, "IPLit \"" + esc(t) + "\"")
+                    NsyIpExpr(v, f, sp) =>
+                        ln(d, depth + 1, "IPExpr spec=" + opt_name(f))
+                        expr(d, depth + 2, v)
+        NsyExListComp(c)          =>
+            ln(d, depth, "ListComp guard=" + b01(c.filter != None))
+            expr(d, depth + 1, c.elem)
+            pat(d, depth + 1, c.binder)
+            expr(d, depth + 1, c.source)
+            opt_expr(d, depth + 1, c.filter)
+        NsyExParen(x)             =>
+            ln(d, depth, "Paren")
+            expr(d, depth + 1, x)
+        NsyExError                => ln(d, depth, "ExprError")
+
+fn opt_expr(d: D, depth: Int, e: ?NsyExpr)
+    match e
+        Some(x) => expr(d, depth, x)
+        None    => ()
+
+fn lambda(d: D, depth: Int, lam: NsyLambda)
+    match lam.body
+        NsyLbExpr(v)  =>
+            ln(d,
+                depth,
+                "Lambda params=" + names(lam.params) + " parens=" + b01(lam.parens) + " body=expr")
+            expr(d, depth + 1, v)
+        NsyLbBlock(b) =>
+            ln(d,
+                depth,
+                "Lambda params=" + names(lam.params) + " parens=" + b01(lam.parens) + " body=block")
+            stmts(d, depth + 1, b)
+
+fn match_node(d: D, depth: Int, n: NsyMatch)
+    ln(d, depth, "Match " + str.from_int(list.len(n.arms)))
+    expr(d, depth + 1, n.subject)
+    for a in n.arms
+        ln(d, depth + 1, "Arm guard=" + b01(a.guard != None))
+        pat(d, depth + 2, a.pat)
+        opt_expr(d, depth + 2, a.guard)
+        match a.body
+            NsyAbExpr(v)  =>
+                ln(d, depth + 2, "Body expr")
+                expr(d, depth + 3, v)
+            NsyAbBlock(b) =>
+                body(d, depth + 2, "Body block", b)
+            NsyAbStmt(s)  =>
+                ln(d, depth + 2, "Body stmt")
+                stmt(d, depth + 3, s)
+
+// ── statements ──────────────────────────────────────────────────────
+
+fn body(d: D, depth: Int, word: Str, b: [NsyStmt])
+    ln(d, depth, word + " " + str.from_int(list.len(b)))
+    stmts(d, depth + 1, b)
+
+fn stmts(d: D, depth: Int, b: [NsyStmt])
+    for s in b
+        stmt(d, depth, s)
+
+fn stmt(d: D, depth: Int, s: NsyStmt)
+    match s.kind
+        NsyStLet(n, m, t, v)           =>
+            ln(d, depth, "Let " + n + " mut=" + b01(m) + " ty=" + b01(t != None))
+            opt_ty(d, depth + 1, t)
+            expr(d, depth + 1, v)
+        NsyStVar(n, t, v)              =>
+            ln(d, depth, "VarStmt " + n + " ty=" + b01(t != None))
+            opt_ty(d, depth + 1, t)
+            expr(d, depth + 1, v)
+        NsyStLetTuple(isv, ps, v)      =>
+            ln(d, depth, "LetTuple var=" + b01(isv) + " " + str.from_int(list.len(ps)))
+            for q in ps
+                pat(d, depth + 1, q)
+            expr(d, depth + 1, v)
+        NsyStLetElse(isv, p, v, b, il) =>
+            ln(d, depth, "LetElse var=" + b01(isv) + " inline=" + b01(il))
+            pat(d, depth + 1, p)
+            // The compiler binds several names through a tuple of them, and none
+            // through the unit value.
+            let bound = binders(p)
+            if list.len(bound) > 1
+                ln(d, depth + 1, "Tuple " + str.from_int(list.len(bound)))
+            if list.len(bound) == 0
+                ln(d, depth + 1, "Lit Unit")
+            expr(d, depth + 1, v)
+            body(d, depth + 1, "Else", b)
+        NsyStAssign(t, op, v)          =>
+            // The compiler lowers `a %= b` and the bitwise forms to
+            // `a = a % b`; the dump does the same so the two compare.
+            match expanded_op(op)
+                Some(bop) =>
+                    ln(d, depth, "Assign =")
+                    expr(d, depth + 1, t)
+                    ln(d, depth + 1, "Binop " + bop)
+                    expr(d, depth + 2, t)
+                    expr(d, depth + 2, v)
+                None      =>
+                    ln(d, depth, "Assign " + nsyast.assign_op_text(op))
+                    expr(d, depth + 1, t)
+                    expr(d, depth + 1, v)
+        NsyStExpr(v)                   =>
+            ln(d, depth, "ExprStmt")
+            expr(d, depth + 1, v)
+        NsyStFor(b, t, src, bd)        =>
+            ln(d, depth, "For ty=" + b01(t != None))
+            pat(d, depth + 1, b)
+            opt_ty(d, depth + 1, t)
+            expr(d, depth + 1, src)
+            body(d, depth + 1, "Body", bd)
+        NsyStWhile(c, bd)              =>
+            ln(d, depth, "While")
+            expr(d, depth + 1, c)
+            body(d, depth + 1, "Body", bd)
+        NsyStReturn(v)                 =>
+            ln(d, depth, "Return v=" + b01(v != None))
+            opt_expr(d, depth + 1, v)
+        NsyStBreak(v)                  =>
+            ln(d, depth, "Break v=" + b01(v != None))
+            opt_expr(d, depth + 1, v)
+        NsyStContinue                  => ln(d, depth, "Continue")
+        NsyStDecl(dc)                  =>
+            ln(d, depth, "DeclStmt")
+            decl(d, depth + 1, dc)
+        NsyStPass                      => ln(d, depth, "Pass")
+        NsyStSystem(bd)                => body(d, depth, "System", bd)
+        NsyStWrapping(bd)              =>
+            // The compiler lowers a `wrapping` block to `if true`.
+            ln(d, depth, "Lit Bool 1")
+            body(d, depth, "Wrapping", bd)
+        NsyStAsm(a)                    => asm_block(d, depth, a)
+        NsyStDischarge(eff, bd)        =>
+            ln(d, depth, "Discharge " + effects(eff))
+            body(d, depth + 1, "Body", bd)
+        NsyStError                     => ln(d, depth, "StmtError")
+
+fn expanded_op(op: NsyAssignOp) -> ?Str
+    match op
+        NsyAsgMod        => Some("%")
+        NsyAsgBAnd       => Some("&")
+        NsyAsgBOr        => Some("|")
+        NsyAsgBXor       => Some("^")
+        NsyAsgShl        => Some("<<")
+        NsyAsgShr        => Some(">>")
+        NsyAsgShrLogical => Some(">>>")
+        _                => None
+
+fn asm_block(d: D, depth: Int, a: NsyAsmBlock)
+    ln(d, depth, "Asm " + a.arch + " inline=" + b01(a.inline) + " \"" + esc(a.template) + "\"")
+    for it in a.items
+        match it
+            NsyAsmIn(op)         =>
+                ln(d, depth + 1, "AsmIn " + op.name + " \"" + esc(op.constraint) + "\"")
+                opt_expr(d, depth + 2, op.value)
+            NsyAsmOut(op)        =>
+                ln(d, depth + 1, "AsmOut " + op.name + " \"" + esc(op.constraint) + "\"")
+                opt_ty(d, depth + 2, op.ty)
+            NsyAsmClobber(t, sp) => ln(d, depth + 1, "AsmClobber \"" + esc(t) + "\"")
+
+// ── declarations ────────────────────────────────────────────────────
+
+fn annots(d: D, depth: Int, xs: [NsyAnnot])
+    for a in xs
+        ln(d, depth, "Annot " + a.name + " " + str.from_int(list.len(a.args)))
+        for g in a.args
+            match g.value
+                NsyAvLit(l)  =>
+                    ln(d, depth + 1, "AnnArg label=" + opt_name(g.label))
+                    ln(d, depth + 2, "Lit " + lit_line(l))
+                NsyAvName(t) =>
+                    ln(d, depth + 1, "AnnArg label=" + opt_name(g.label))
+                    if str.contains(t, "-")
+                        ln(d, depth + 2, "Lit Str \"" + t + "\"")
+                    else
+                        ln(d, depth + 2, "Var " + t)
+
+fn tparams(d: D, depth: Int, xs: [NsyTypeParam]) -> Str
+    var out: [Str] = []
+    for t in xs
+        list.push(out, t.name)
+    names(out)
+
+fn tparam_lines(d: D, depth: Int, xs: [NsyTypeParam])
+    for t in xs
+        for b in t.bounds
+            ln(d, depth, "Bound " + t.name + " " + b.name + " " + opt_name(b.binds_effect))
+
+fn params(d: D, depth: Int, xs: [NsyParam])
+    for q in xs
+        var mode = "mut=0"
+        match q.mode
+            NsyPmPlain => ()
+            NsyPmMut   =>
+                mode = "mut=1 kw=mut"
+            NsyPmVar   =>
+                mode = "mut=1 kw=var"
+        ln(d, depth, "Param " + q.name + " " + mode + " default=" + b01(q.default != None))
+        match q.ty
+            Some(t) => ty(d, depth + 1, t)
+            None    => ln(d, depth + 1, "TName Self")
+        opt_expr(d, depth + 1, q.default)
+
+fn fn_decl(d: D, depth: Int, f: NsyFn)
+    ln(d, depth, "Fn " + f.name + " async=" + b01(f.is_async) + " const=" + b01(f.is_const)
+       + " tparams=" + tparams(d, depth, f.tparams) + " params=" + str.from_int(list.len(f.params))
+       + " ret=" + b01(f.ret != None) + " ro=" + b01(f.ret_readonly) + " " + effects(f.effects)
+       + " annots=" + str.from_int(list.len(f.annots)) + " pub=" + b01(f.is_pub)
+       + " body=" + b01(f.has_body))
+    annots(d, depth + 1, f.annots)
+    tparam_lines(d, depth + 1, f.tparams)
+    params(d, depth + 1, f.params)
+    match f.ret
+        Some(t) =>
+            ln(d, depth + 1, "Ret")
+            ty(d, depth + 2, t)
+        None    => ()
+    if f.has_body
+        body(d, depth + 1, "Body", f.body)
+
+fn variants(d: D, depth: Int, vs: [NsyVariant])
+    for v in vs
+        ln(d, depth, "Variant " + v.name + " " + str.from_int(list.len(v.fields)))
+        for f in v.fields
+            ln(d, depth + 1, "VField " + f.name)
+            ty(d, depth + 2, f.ty)
+
+fn reg_decl(d: D, depth: Int, r: NsyRegister)
+    ln(d,
+        depth,
+        "Register " + r.name + " addr=" + lit_line(r.addr) + " width=" + str.from_int(r.width))
+    match r.count
+        Some(c) => ln(d, depth + 1, "Count " + lit_line(c))
+        None    => ()
+    match r.stride
+        Some(c) => ln(d, depth + 1, "Stride " + lit_line(c))
+        None    => ()
+    for f in r.fields
+        ln(d,
+            depth + 1,
+            "RField " + f.name + " bits=" + str.from_int(f.bits) + " offset=" + opt_int(f.offset))
+
+fn opt_int(v: ?Int) -> Str
+    match v
+        Some(x) => str.from_int(x)
+        None    => "-"
+
+fn size_text(s: NsySize) -> Str
+    lit_line(s.lit) + s.unit
+
+fn map_decl(d: D, depth: Int, m: NsyMemoryMap)
+    ln(d, depth, "MemoryMap " + m.name)
+    for it in m.items
+        match it.kind
+            NsyMiRegion(n, base, size) => ln(d, depth + 1, "Region " + n + " " + lit_line(base) + " " + size_text(size))
+            NsyMiEntry(s)              => ln(d, depth + 1, "Entry " + s)
+            NsyMiSection(n, r, tail)   =>
+                var t = ""
+                match tail
+                    NsyStNone      =>
+                        t = ""
+                    NsyStLoadTo(x) =>
+                        t = " load_to " + x
+                    NsyStPadTo(sz) =>
+                        t = " pad_to " + size_text(sz)
+                    NsyStWords(ws) =>
+                        t = " words " + str.from_int(list.len(ws))
+                ln(d, depth + 1, "Section " + n + " in " + r + t)
+
+fn decl(d: D, depth: Int, dc: NsyDecl)
+    match dc.kind
+        NsyDcFn(f)             => fn_decl(d, depth, f)
+        NsyDcStruct(s)         =>
+            ln(d, depth, "Struct " + s.name + " tparams=" + tparams(d, depth, s.tparams)
+               + " fields=" + str.from_int(list.len(s.fields)) + " annots=" + str.from_int(list.len(s.annots))
+               + " pub=" + b01(s.is_pub))
+            annots(d, depth + 1, s.annots)
+            tparam_lines(d, depth + 1, s.tparams)
+            for f in s.fields
+                var endian = "none"
+                match nsyast.endian_of(f.annots)
+                    NsyEndNone   => ()
+                    NsyEndBig    =>
+                        endian = "be"
+                    NsyEndLittle =>
+                        endian = "le"
+                ln(d, depth + 1, "SDField " + f.name + " mut=" + b01(f.is_mut) + " endian=" + endian
+                   + " default=" + b01(f.default != None))
+                ty(d, depth + 2, f.ty)
+                opt_expr(d, depth + 2, f.default)
+                // The compiler also lands `@default(v)` in the default slot.
+                match nsyast.find_annot(f.annots, "default")
+                    Some(a) =>
+                        if f.default == None and list.len(a.args) == 1
+                            match a.args[0].value
+                                NsyAvLit(l)  => ln(d, depth + 2, "Lit " + lit_line(l))
+                                NsyAvName(t) => ()
+                    None    => ()
+                annots(d, depth + 2, f.annots)
+        NsyDcEnum(e)           =>
+            ln(d, depth, "Enum " + e.name + " tparams=" + tparams(d, depth, e.tparams)
+               + " variants=" + str.from_int(list.len(e.variants)) + " annots=" + str.from_int(list.len(e.annots))
+               + " pub=" + b01(e.is_pub))
+            annots(d, depth + 1, e.annots)
+            tparam_lines(d, depth + 1, e.tparams)
+            variants(d, depth + 1, e.variants)
+        NsyDcErrorKind(e)      =>
+            ln(d, depth, "ErrorKind " + e.name + " " + str.from_int(list.len(e.variants)))
+            for v in e.variants
+                ln(d,
+                    depth + 1,
+                    "EVariant " + v.name + " code=\"" + esc(v.code) + "\" " + str.from_int(list.len(v.fields)))
+                for f in v.fields
+                    ln(d, depth + 2, "VField " + f.name)
+                    ty(d, depth + 3, f.ty)
+        NsyDcStateMachine(m)   =>
+            ln(d, depth, "StateMachine " + m.name)
+            ln(d, depth + 1, "States")
+            variants(d, depth + 2, m.states)
+            ln(d, depth + 1, "Events")
+            variants(d, depth + 2, m.events)
+            for t in m.transitions
+                ln(d, depth + 1, "Transition guard=" + b01(t.guard != None))
+                pat(d, depth + 2, t.state_pat)
+                pat(d, depth + 2, t.event_pat)
+                opt_expr(d, depth + 2, t.guard)
+                expr(d, depth + 2, t.target)
+        NsyDcRegister(r)       => reg_decl(d, depth, r)
+        NsyDcPeripheral(p)     =>
+            ln(d, depth, "Peripheral " + p.name + " base=" + lit_line(p.base))
+            for r in p.registers
+                reg_decl(d, depth + 1, r)
+        NsyDcPeripheralType(p) =>
+            ln(d, depth, "PeripheralType " + p.name + " pub=" + b01(p.is_pub))
+            for r in p.registers
+                reg_decl(d, depth + 1, r)
+        NsyDcMemoryMap(m)      => map_decl(d, depth, m)
+        NsyDcVectorTable(v)    =>
+            ln(d, depth, "VectorTable " + v.arch + " addr=" + opt_lit(v.addr))
+            for s in v.slots
+                ln(d, depth + 1, "Slot " + s.name + " " + s.symbol)
+            match v.irqs
+                NsyIrqFromBsp(ns, n) => ln(d, depth + 1, "IrqsFrom " + ns + "." + n)
+                NsyIrqInline(ss)     =>
+                    for s in ss
+                        ln(d, depth + 1, "Irq " + s.name + " " + lit_line(s.vector))
+                NsyIrqNone           => ()
+        NsyDcBsp(b)            =>
+            ln(d, depth, "Bsp " + b.name)
+            for m in b.members
+                bsp_member(d, depth + 1, m)
+        NsyDcTrait(t)          =>
+            ln(d, depth, "Trait " + t.name + " tparams=" + tparams(d, depth, t.tparams)
+               + " effparams=" + names(t.effect_params) + " bounds=" + names(t.bounds)
+               + " assoc=" + str.from_int(list.len(t.assoc_types)) + " members=" + str.from_int(list.len(t.members))
+               + " annots=" + str.from_int(list.len(t.annots)) + " pub=" + b01(t.is_pub))
+            annots(d, depth + 1, t.annots)
+            tparam_lines(d, depth + 1, t.tparams)
+            for a in t.assoc_types
+                ln(d, depth + 1, "Assoc " + a.name + " default=" + b01(a.default != None))
+                opt_ty(d, depth + 2, a.default)
+            for m in t.members
+                match m
+                    NsyTmSig(sg)    =>
+                        ln(d, depth + 1, "Sig " + sg.name + " async=" + b01(sg.is_async) + " params="
+                           + str.from_int(list.len(sg.params)) + " ret=" + b01(sg.ret != None) + " " + effects(sg.effects))
+                        params(d, depth + 2, sg.params)
+                        match sg.ret
+                            Some(r) =>
+                                ln(d, depth + 2, "Ret")
+                                ty(d, depth + 3, r)
+                            None    => ()
+                    NsyTmDefault(f) => fn_decl(d, depth + 1, f)
+        NsyDcImpl(im)          =>
+            ln(d, depth, "Impl trait=" + dash(unqualified(im.trait_name)) + " for=" + nsyast.impl_target_key(im.target)
+               + " targs=" + str.from_int(list.len(im.trait_args)) + " " + effects(im.effects)
+               + " assoc=" + str.from_int(list.len(im.assoc_types)) + " fns=" + str.from_int(list.len(im.fns))
+               + " pass=" + b01(im.pass_body))
+            for t in im.trait_args
+                ty(d, depth + 1, t)
+            for a in im.assoc_types
+                ln(d, depth + 1, "Assoc " + a.name)
+                ty(d, depth + 2, a.ty)
+            for f in im.fns
+                fn_decl(d, depth + 1, f)
+        NsyDcUse(u)            =>
+            var nm = "-"
+            var renames = ""
+            match u.names
+                Some(ns) =>
+                    var xs: [Str] = []
+                    var rs: [Str] = []
+                    for n in ns
+                        list.push(xs, n.name)
+                        match n.rename
+                            Some(r) => list.push(rs, n.name + ">" + r)
+                            None    => ()
+                    nm = names(xs)
+                    if list.len(rs) > 0
+                        renames = " renames=" + list.join(rs, ",")
+                None     => ()
+            ln(d, depth, "Use " + list.join(u.path, ".") + " names=" + nm + " alias=" + opt_name(u.bind_as)
+               + " glob=" + b01(u.glob) + " pub=" + b01(u.is_pub) + renames)
+        NsyDcPrompt(p)         =>
+            ln(d, depth, "Prompt " + p.name + " base=" + opt_name(p.base) + " params=" + str.from_int(list.len(p.params))
+               + " body=\"" + esc(p.body) + "\"")
+            params(d, depth + 1, p.params)
+            for it in p.items
+                match it.kind
+                    NsyPiAppend(t)      => ln(d, depth + 1, "Append \"" + esc(t) + "\"")
+                    NsyPiOverride(n, v) =>
+                        ln(d, depth + 1, "Override " + n)
+                        expr(d, depth + 2, v)
+        NsyDcAlias(a)          =>
+            ln(d, depth, "Alias " + a.name + " tparams=" + tparams(d, depth, a.tparams)
+               + " annots=" + str.from_int(list.len(a.annots)) + " pub=" + b01(a.is_pub))
+            annots(d, depth + 1, a.annots)
+            ty(d, depth + 1, a.ty)
+        NsyDcFrame(f)          =>
+            var ls: [Str] = []
+            for l in f.layers
+                if l.bracketed
+                    list.push(ls, "[" + l.name + "]")
+                else
+                    list.push(ls, l.name)
+            ln(d, depth, "Frame " + f.name + " layers=" + names(ls))
+        NsyDcConst(c)          =>
+            ln(d, depth, "Const " + c.name + " ty=" + b01(c.ty != None) + " pub=" + b01(c.is_pub))
+            opt_ty(d, depth + 1, c.ty)
+            expr(d, depth + 1, c.value)
+        NsyDcStatic(s)         =>
+            ln(d,
+                depth,
+                "Static " + s.name + " size=" + lit_line(s.size) + " addr=" + opt_lit(s.addr) + " pub=" + b01(s.is_pub))
+        NsyDcWhen(c)           =>
+            ln(d, depth, "When")
+            expr(d, depth + 1, c)
+        NsyDcStmt(s)           =>
+            ln(d, depth, "TopStmt")
+            stmt(d, depth + 1, s)
+        NsyDcError             => ln(d, depth, "DeclError")
+
+fn opt_lit(l: ?NsyLit) -> Str
+    match l
+        Some(x) => lit_line(x)
+        None    => "-"
+
+fn bsp_member(d: D, depth: Int, m: NsyBspMember)
+    match m.kind
+        NsyBmText(k, v)      => ln(d, depth, "BspText " + k + " \"" + esc(v) + "\"")
+        NsyBmNumber(k, v)    => ln(d, depth, "BspNumber " + k + " " + lit_line(v))
+        NsyBmIrq(n, v, als)  => ln(d, depth, "BspIrq " + n + " " + lit_line(v) + " aliases=" + names(als))
+        NsyBmBlock(k, lines) =>
+            ln(d, depth, "BspBlock " + k + " " + str.from_int(list.len(lines)))
+            for l in lines
+                var wl: [Str] = []
+                for w in l.words
+                    match w
+                        NsyBwName(t)   => list.push(wl, t)
+                        NsyBwNumber(x) => list.push(wl, lit_line(x))
+                        NsyBwText(t)   => list.push(wl, "\"" + esc(t) + "\"")
+                ln(d, depth + 1, "BspLine " + l.name + " " + list.join(wl, " "))
+        NsyBmMemoryMap(mm)   => map_decl(d, depth, mm)
+        NsyBmPeripheral(p)   =>
+            ln(d, depth, "Peripheral " + p.name + " base=" + lit_line(p.base))
+            for r in p.registers
+                reg_decl(d, depth + 1, r)
+
+// The names a pattern binds, in order, each once and without `_`.
+fn binders(p: NsyPat) -> [Str]
+    var out: [Str] = []
+    collect_binders(p, var out)
+    out
+
+fn add_name(var out: [Str], n: Str)
+    if n != "_" and not list.contains(out, n)
+        list.push(out, n)
+
+fn collect_binders(p: NsyPat, var out: [Str])
+    match p.kind
+        NsyPaVar(n)            => add_name(var out, n)
+        NsyPaEnum(n, args, pr) =>
+            for q in args
+                collect_binders(q, var out)
+        NsyPaStruct(n, fs, r)  =>
+            for f in fs
+                match f.pat
+                    Some(q) => collect_binders(q, var out)
+                    None    => add_name(var out, f.name)
+        NsyPaTuple(ps)         =>
+            for q in ps
+                collect_binders(q, var out)
+        NsyPaList(ps)          =>
+            for q in ps
+                collect_binders(q, var out)
+        NsyPaAs(q, n)          =>
+            collect_binders(q, var out)
+            add_name(var out, n)
+        NsyPaOr(ps)            =>
+            for q in ps
+                collect_binders(q, var out)
+        NsyPaCons(hs, rest)    =>
+            for q in hs
+                collect_binders(q, var out)
+            add_name(var out, rest)
+        _                      => ()
+
+// The compiler folds `-` and the bare 2^63 into one literal.
+fn folds_to_min(op: NsyUnOp, x: NsyExpr) -> Bool
+    if op != NsyUnNeg
+        return false
+    match x.kind
+        NsyExLit(l) =>
+            match l.kind
+                NsyLitIntMin =>
+                    return true
+                _            =>
+                    return false
+        _           =>
+            return false
+
+// A whole parse as text: the tree, then a line for each fault.
+pub fn report(src: NsySource, r: NsyParseResult) -> Str
+    let buf = str.builder_new()
+    let _ = str.builder_append(buf, dump_tree(src, r.tree))
+    for f in r.faults
+        let lc = nsytoken.line_col(src, f.span.start)
+        let _ = str.builder_append(buf,
+            "FAULT " + str.from_int(lc.line) + ":" + str.from_int(lc.col) + " " + nsyparse.fault_message(f) + "\n")
+    let out = str.builder_to_str(buf)
+    str.builder_drop(buf)
+    out

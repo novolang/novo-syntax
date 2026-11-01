@@ -1,0 +1,88 @@
+// Broken statements.  Each broken line is skipped and the next line parses.
+
+fn a(x: Int) -> Int
+    let y =
+    let z = 1
+    return z
+    x +
+    pass
+    if x
+    pass
+    match x
+    pass
+    for in xs
+        pass
+    while
+        pass
+    let q: = 1
+    z = 
+    pass
+    break 1 2
+    pass
+    let = 3
+    foo.
+    pass
+    a?.
+    pass
+    y as
+    pass
+    let t = x ? y
+    pass
+    let m = -
+    pass
+    pass pass
+    var
+
+fn b()
+    match x
+        1 =>
+        2 => 3
+        => 4
+        _ => 5
+    match y
+    let k = 1
+
+fn c()
+    pass
+        pass
+    pass
+
+fn d()
+    system
+    pass
+    asm
+    pass
+    unsafe_discharge
+    pass
+    let (a, b) = 
+    pass
+    let Some(x) = o else
+    pass
+    return 1 2
+    let Some(y) = o else 5 6
+    let (c, d) = e else return 7 8
+    match z
+        -"x" => 1
+        1..= => 2
+        "a${b}" => 3
+        -y => 8
+        _ => 7
+
+fn e()
+    let r = match x
+        1 => return 1 2
+        2 => continue 3
+        3 => a = 
+        4 => if x
+        5 => foo
+    pass
+
+fn assembly()
+    asm cortex_m
+        "nop"
+        input x
+        output y = 1 @ "r"
+        clobber "memory"
+
+fn after()
+    pass

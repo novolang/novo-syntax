@@ -1,0 +1,4 @@
+Program 1
+  DeclError
+FAULT 1:19 expected a type
+FAULT 1:30 expected a number

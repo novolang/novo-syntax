@@ -1,0 +1,461 @@
+Program 64
+  Use std.str names=- alias=- glob=0 pub=0
+  Use std.list names=- alias=lst glob=0 pub=0
+  Use a.b.c names=- alias=- glob=0 pub=0
+  Use a.b names=c,d alias=- glob=0 pub=0
+  Use a.b names=c,d alias=- glob=0 pub=0 renames=c>e
+  Use a names=- alias=- glob=1 pub=0
+  Use a.b names=- alias=- glob=0 pub=1
+  Const LIMIT ty=0 pub=0
+    Lit Int 10
+  Const NAME ty=1 pub=0
+    TName Str
+    Lit Str "x"
+  Const EXPORTED ty=1 pub=1
+    TName Int
+    Lit Int 1
+  Alias Pair tparams=T annots=0 pub=0
+    TTuple 2
+      TName T
+      TName T
+  Alias Handler tparams=- annots=0 pub=1
+    TFn 1 effs=io effw=1
+      TName Int
+      TName Int
+  Alias Numbers tparams=- annots=0 pub=0
+    TList
+      TName Int
+  Struct Point tparams=- fields=8 annots=1 pub=1
+    Annot derive 2
+      AnnArg label=-
+        Var Eq
+      AnnArg label=-
+        Var Ord
+    SDField x mut=0 endian=none default=0
+      TName Int
+    SDField y mut=0 endian=none default=1
+      TName Int
+      Lit Int 0
+    SDField z mut=1 endian=none default=0
+      TName Int
+    SDField w mut=1 endian=none default=0
+      TName Int
+    SDField tag mut=0 endian=be default=0
+      TName u16
+      Annot be 0
+    SDField count mut=0 endian=le default=0
+      TName u32
+      Lit Int 5
+      Annot le 0
+      Annot default 1
+        AnnArg label=-
+          Lit Int 5
+    SDField name mut=0 endian=none default=0
+      TName Str
+      Annot rename 1
+        AnnArg label=-
+          Lit Str "id"
+    SDField limit mut=0 endian=none default=0
+      TName Int
+      Annot default 1
+        AnnArg label=-
+          Var DEFAULT_LIMIT
+  Struct Generic tparams=T,U,V fields=2 annots=0 pub=0
+    Bound U Ord -
+    Bound V Ord -
+    Bound V Display -
+    SDField first mut=0 endian=none default=0
+      TName T
+    SDField second mut=0 endian=none default=0
+      TName U
+  Struct Holder tparams=D,S fields=1 annots=0 pub=0
+    Bound D flash.Flash -
+    Bound S Read e
+    SDField d mut=0 endian=none default=0
+      TName D
+  Enum Color tparams=- variants=3 annots=1 pub=0
+    Annot value 0
+    Variant Red 0
+    Variant Green 0
+    Variant Blue 0
+  Enum Shape tparams=T variants=3 annots=0 pub=1
+    Variant Circle 1
+      VField radius
+        TName T
+    Variant Rect 2
+      VField w
+        TName T
+      VField h
+        TName T
+    Variant Empty 0
+  Fn plain async=0 const=0 tparams=- params=0 ret=0 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+    Body 1
+      Pass
+  Fn public_fn async=0 const=0 tparams=- params=2 ret=1 ro=0 effs=- effw=0 annots=0 pub=1 body=1
+    Param a mut=0 default=0
+      TName Int
+    Param b mut=0 default=1
+      TName Str
+      Lit Str "x"
+    Ret
+      TName Int
+    Body 1
+      ExprStmt
+        Var a
+  Fn asynchronous async=1 const=0 tparams=- params=0 ret=1 ro=0 effs=async effw=1 annots=0 pub=0 body=1
+    Ret
+      TName Int
+    Body 1
+      ExprStmt
+        Lit Int 1
+  Fn constant async=0 const=1 tparams=- params=0 ret=1 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+    Ret
+      TName Int
+    Body 1
+      ExprStmt
+        Lit Int 1
+  Fn annotated async=0 const=0 tparams=- params=0 ret=0 ro=0 effs=- effw=0 annots=2 pub=0 body=1
+    Annot inline 0
+    Annot test 0
+    Body 1
+      Pass
+  Fn annotated_both_sides async=0 const=0 tparams=- params=0 ret=0 ro=0 effs=- effw=0 annots=1 pub=1 body=1
+    Annot pure 0
+    Body 1
+      Pass
+  Fn generic async=0 const=0 tparams=T,U params=2 ret=1 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+    Bound U Ord -
+    Bound U Eq -
+    Param x mut=0 default=0
+      TName T
+    Param y mut=0 default=0
+      TName U
+    Ret
+      TName T
+    Body 1
+      ExprStmt
+        Var x
+  Fn bound_effect async=0 const=0 tparams=S params=1 ret=1 ro=0 effs=e effw=1 annots=0 pub=0 body=1
+    Bound S Read e
+    Param s mut=0 default=0
+      TName S
+    Ret
+      TName Int
+    Body 1
+      ExprStmt
+        Lit Int 1
+  Fn effects_all async=0 const=0 tparams=- params=0 ret=0 ro=0 effs=io,net,ai,hw,fs,ffi,time,rand,mutate,mcp,ipc,async,expect_invariant effw=1 annots=0 pub=0 body=1
+    Body 1
+      Pass
+  Fn effects_empty async=0 const=0 tparams=- params=0 ret=0 ro=0 effs=- effw=1 annots=0 pub=0 body=1
+    Body 1
+      Pass
+  Fn effects_poly async=0 const=0 tparams=F params=1 ret=0 ro=0 effs=f,io effw=1 annots=0 pub=0 body=1
+    Bound F Call f
+    Param g mut=0 default=0
+      TName F
+    Body 1
+      Pass
+  Fn params async=0 const=0 tparams=- params=6 ret=0 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+    Param self mut=0 default=0
+      TName Self
+    Param self2 mut=1 kw=var default=0
+      TName Int
+    Param m mut=1 kw=mut default=0
+      TName Int
+    Param _ mut=0 default=0
+      TName Int
+    Param _ mut=1 kw=var default=0
+      TName Int
+    Param _ mut=1 kw=mut default=0
+      TName Int
+    Body 1
+      Pass
+  Fn with_self async=0 const=0 tparams=- params=1 ret=0 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+    Param self mut=0 default=0
+      TName Self
+    Body 1
+      Pass
+  Fn var_self async=0 const=0 tparams=- params=1 ret=0 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+    Param self mut=1 kw=var default=0
+      TName Self
+    Body 1
+      Pass
+  Fn mut_self async=0 const=0 tparams=- params=1 ret=0 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+    Param self mut=1 kw=mut default=0
+      TName Self
+    Body 1
+      Pass
+  Fn readonly_result async=0 const=0 tparams=- params=0 ret=1 ro=1 effs=- effw=0 annots=0 pub=0 body=1
+    Ret
+      TList
+        TName Int
+    Body 1
+      ExprStmt
+        ListLit 0
+  Fn external async=0 const=0 tparams=- params=1 ret=1 ro=0 effs=- effw=0 annots=1 pub=0 body=0
+    Annot ffi 1
+      AnnArg label=-
+        Lit Str "c"
+    Param x mut=0 default=0
+      TName Int
+    Ret
+      TName Int
+  Fn dotted async=0 const=0 tparams=- params=0 ret=0 ro=0 effs=- effw=0 annots=1 pub=0 body=1
+    Annot intent.verify 1
+      AnnArg label=-
+        Var x
+    Body 1
+      Pass
+  Fn many_args async=0 const=0 tparams=- params=0 ret=0 ro=0 effs=- effw=0 annots=8 pub=0 body=1
+    Annot satisfies 1
+      AnnArg label=-
+        Lit Str "REQ-001"
+    Annot satisfies 1
+      AnnArg label=-
+        Lit Str "REQ-DNS-001"
+    Annot tag 1
+      AnnArg label=-
+        Var system
+    Annot limits 5
+      AnnArg label=-
+        Lit Int 3
+      AnnArg label=-
+        Lit Float 2.5
+      AnnArg label=-
+        Lit Bool 1
+      AnnArg label=-
+        Lit Bool 0
+      AnnArg label=-
+        Lit Str "text"
+    Annot when 1
+      AnnArg label=uart
+        Lit Str "semihost"
+    Annot when 1
+      AnnArg label=flag
+        Lit Bool 1
+    Annot when 1
+      AnnArg label=flag
+        Lit Bool 0
+    Annot when 1
+      AnnArg label=board
+        Var other
+    Body 1
+      Pass
+  Fn function_types async=0 const=0 tparams=- params=3 ret=1 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+    Param f mut=0 default=0
+      TFn 2 effs=- effw=0
+        TName Int
+        TName Str
+        TName Bool
+    Param g mut=0 default=0
+      TFn 0 effs=io effw=1
+        TName Unit
+    Param h mut=0 default=0
+      TFn 1 effs=mutate effw=1
+        TName Int
+        TFn 0 effs=- effw=0
+          TName Int
+    Ret
+      TFn 1 effs=io effw=1
+        TName Int
+        TName Int
+    Body 1
+      ExprStmt
+        Var f
+  Fn types async=0 const=0 tparams=- params=16 ret=0 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+    Param a mut=0 default=0
+      TOpt
+        TName Int
+    Param b mut=0 default=0
+      TOpt
+        TOpt
+          TName Int
+    Param c mut=0 default=0
+      TWeak
+        TName Node
+    Param d mut=0 default=0
+      TDyn
+        TName Show
+    Param e mut=0 default=0
+      TPtr const=0
+        TName Int
+    Param f mut=0 default=0
+      TPtr const=1
+        TName Int
+    Param g mut=0 default=0
+      TArray Int 16
+        TName u8
+    Param h mut=0 default=0
+      TList
+        TList
+          TName Int
+    Param i mut=0 default=0
+      TTuple 3
+        TName Int
+        TName Str
+        TName Bool
+    Param j mut=0 default=0
+      TName Unit
+    Param k mut=0 default=0
+      TName Int
+    Param l mut=0 default=0
+      TName m.Type
+    Param n mut=0 default=0
+      TGeneric m.Gen 1
+        TName Int
+    Param o mut=0 default=0
+      TGeneric Vec 1
+        TGeneric Vec 1
+          TName Int
+    Param p mut=0 default=0
+      TGeneric Map 2
+        TName Str
+        TGeneric Vec 1
+          TGeneric Vec 1
+            TName Int
+    Param q mut=0 default=0
+      TOpt
+        TList
+          TName Int
+    Body 1
+      Pass
+  Fn heapless async=0 const=0 tparams=- params=4 ret=0 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+    Param a mut=0 default=0
+      TName Vec family
+    Param b mut=0 default=0
+      TName Deque family
+    Param c mut=0 default=0
+      TName String family
+    Param d mut=0 default=0
+      TName Map family
+    Body 1
+      Pass
+  Trait Show tparams=- effparams=- bounds=- assoc=0 members=1 annots=0 pub=0
+    Sig show async=0 params=1 ret=1 effs=- effw=0
+      Param self mut=0 default=0
+        TName Self
+      Ret
+        TName Str
+  Trait Container tparams=T effparams=e bounds=Ord assoc=2 members=3 annots=0 pub=0
+    Assoc Item default=0
+    Assoc Key default=1
+      TName Int
+    Sig get async=0 params=2 ret=1 effs=e effw=1
+      Param self mut=0 default=0
+        TName Self
+      Param i mut=0 default=0
+        TName Int
+      Ret
+        TName T
+    Sig fetch async=1 params=1 ret=1 effs=- effw=0
+      Param self mut=0 default=0
+        TName Self
+      Ret
+        TName T
+    Fn size async=0 const=0 tparams=U params=2 ret=1 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+      Param self mut=0 default=0
+        TName Self
+      Param u mut=0 default=0
+        TName U
+      Ret
+        TName Int
+      Body 1
+        ExprStmt
+          Lit Int 0
+  Trait Multi tparams=- effparams=- bounds=a.Ord,Eq assoc=0 members=1 annots=0 pub=0
+    Sig m async=0 params=1 ret=0 effs=- effw=0
+      Param self mut=0 default=0
+        TName Self
+  Trait Empty tparams=- effparams=- bounds=- assoc=0 members=1 annots=0 pub=0
+    Sig nothing async=0 params=1 ret=0 effs=- effw=0
+      Param self mut=0 default=0
+        TName Self
+  Trait Plain tparams=- effparams=e,f bounds=- assoc=0 members=1 annots=0 pub=0
+    Sig run async=0 params=1 ret=0 effs=e,f effw=1
+      Param self mut=0 default=0
+        TName Self
+  Impl trait=Show for=Point targs=0 effs=- effw=0 assoc=0 fns=1 pass=0
+    Fn show async=0 const=0 tparams=- params=1 ret=1 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+      Param self mut=0 default=0
+        TName Self
+      Ret
+        TName Str
+      Body 1
+        ExprStmt
+          Lit Str "point"
+  Impl trait=Container for=Bag targs=1 effs=io effw=1 assoc=1 fns=1 pass=0
+    TName Int
+    Assoc Item
+      TName Int
+    Fn get async=0 const=0 tparams=- params=2 ret=1 ro=0 effs=io effw=1 annots=0 pub=0 body=1
+      Param self mut=0 default=0
+        TName Self
+      Param i mut=0 default=0
+        TName Int
+      Ret
+        TName Int
+      Body 1
+        ExprStmt
+          Var i
+  Impl trait=Show for=list_Int targs=0 effs=- effw=0 assoc=0 fns=1 pass=0
+    Fn show async=0 const=0 tparams=- params=1 ret=1 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+      Param self mut=0 default=0
+        TName Self
+      Ret
+        TName Str
+      Body 1
+        ExprStmt
+          Lit Str "list"
+  Impl trait=Show for=opt_Int targs=0 effs=- effw=0 assoc=0 fns=0 pass=1
+  Impl trait=Show for=tup2_Int_Str targs=0 effs=- effw=0 assoc=0 fns=0 pass=1
+  Impl trait=Show for=list_Int targs=0 effs=- effw=0 assoc=0 fns=0 pass=1
+  Impl trait=Show for=Point targs=0 effs=- effw=0 assoc=0 fns=0 pass=0
+  Impl trait=- for=Point targs=0 effs=- effw=0 assoc=0 fns=2 pass=0
+    Fn new async=0 const=0 tparams=- params=1 ret=1 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+      Param x mut=0 default=0
+        TName Int
+      Ret
+        TName Point
+      Body 1
+        ExprStmt
+          StructLit Point 2
+            SField x
+              Var x
+            SField y
+              Lit Int 0
+    Fn norm async=0 const=0 tparams=- params=1 ret=1 ro=0 effs=- effw=0 annots=1 pub=0 body=1
+      Annot inline 0
+      Param self mut=0 default=0
+        TName Self
+      Ret
+        TName Int
+      Body 1
+        ExprStmt
+          Field x
+            Var self
+  Impl trait=Tr for=Pure targs=0 effs=- effw=1 assoc=0 fns=0 pass=1
+  Impl trait=Tr for=Nested targs=1 effs=- effw=0 assoc=0 fns=0 pass=1
+    TGeneric Vec 1
+      TName Int
+  Impl trait=Tr for=Pair targs=2 effs=- effw=0 assoc=0 fns=0 pass=1
+    TName A
+    TName B
+  Impl trait=Tr for=Deep targs=1 effs=- effw=0 assoc=0 fns=0 pass=1
+    TGeneric Vec 1
+      TGeneric Vec 1
+        TName Int
+  Static BUFFER size=Int 64 addr=- pub=0
+  Static FIXED size=Int 16 addr=Hex 536870912 pub=0
+  Frame Packet layers=Header,Body
+  Frame Stack layers=Eth,Ip,[Tcp]
+  Prompt Greeting base=- params=1 body="Hello {name}"
+    Param name mut=0 default=0
+      TName Str
+  Prompt Derived base=Greeting params=0 body=""
+    Override name
+      Lit Str "world"
+    Append "extra"
+  Prompt Eof base=- params=1 body="tail"
+    Param x mut=0 default=0
+      TName Int

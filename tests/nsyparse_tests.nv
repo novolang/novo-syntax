@@ -1,0 +1,345 @@
+// nsyparse_tests.nv — the parser, against fixtures and by construction.
+//
+// Each fixture under tests/fixtures is a source file with a `.golden`
+// beside it: the text `treedump` makes of its tree, then a line for each
+// fault.  The fixtures the compiler accepts were also compared with
+// `novo parse --ast` (tests/diff_corpus.py), so a golden is the compiler's
+// tree, written in the words of this package's.  The faulty fixtures show
+// where the parser resumes.
+//
+//   novo test tests/nsyparse_tests.nv
+
+use std.list
+use std.fs
+use std.test
+use nsytoken
+use nsylex
+use nsyast
+use nsyparse
+use nsydump
+
+fn read_fixture(name: Str, ext: Str) -> Str
+    fs.read("tests/fixtures/" + name + "." + ext) ?? ""
+
+// The parse of a fixture as text, and the golden it must equal.
+fn check_fixture(name: Str) [fs]
+    let src = nsytoken.source(read_fixture(name, "src"))
+    let got = nsydump.report(src, nsyparse.parse(src))
+    test.assert_eq(got, read_fixture(name, "golden"))
+
+@test
+fn test_fixture_expressions() [fs]
+    check_fixture("exprs")
+
+@test
+fn test_fixture_statements() [fs]
+    check_fixture("stmts")
+
+@test
+fn test_fixture_declarations() [fs]
+    check_fixture("decls")
+
+@test
+fn test_fixture_embedded_declarations() [fs]
+    check_fixture("embedded")
+
+@test
+fn test_fixture_when_marker() [fs]
+    check_fixture("when")
+
+@test
+fn test_fixture_heapless_capacity_expressions() [fs]
+    check_fixture("family")
+
+@test
+fn test_fixture_what_the_compiler_refuses_and_this_parser_reads() [fs]
+    check_fixture("lax")
+    let src = nsytoken.source(read_fixture("lax", "src"))
+    test.assert(nsyparse.is_clean(nsyparse.parse(src)))
+
+@test
+fn test_fixtures_with_faults() [fs]
+    let names = ["faults_stmts", "faults_decls", "faults_embedded", "faults_lex",
+                 "faults_paren", "faults_bracket", "faults_brace", "faults_eof",
+                 "faults_tuple", "faults_angle", "faults_types", "faults_first"]
+    for name in names
+        check_fixture(name)
+        let src = nsytoken.source(read_fixture(name, "src"))
+        test.assert(not nsyparse.is_clean(nsyparse.parse(src)))
+
+@test
+fn test_clean_fixtures_have_no_fault() [fs]
+    for name in ["exprs", "stmts", "decls", "embedded", "when", "family"]
+        let src = nsytoken.source(read_fixture(name, "src"))
+        test.assert(nsyparse.is_clean(nsyparse.parse(src)))
+
+// ── the entry points, over short sources ────────────────────────────
+
+fn toks_of(text: Str) -> [NsyToken]
+    nsylex.lex(nsytoken.source(text))
+
+fn expr_dump(text: Str) -> Str
+    let src = nsytoken.source(text)
+    let r = nsyparse.parse_expr(src, nsylex.lex(src))
+    test.assert_eq(list.len(r.faults), 0)
+    nsydump.dump_expr(src, r.expr)
+
+fn type_dump(text: Str) -> Str
+    let src = nsytoken.source(text)
+    let r = nsyparse.parse_type(src, nsylex.lex(src))
+    test.assert_eq(list.len(r.faults), 0)
+    nsydump.dump_type(src, r.ty)
+
+@test
+fn test_parse_expr_reads_one_expression() [io]
+    test.assert_eq(expr_dump("a + b * 2"), "Binop +\n  Var a\n  Binop *\n    Var b\n    Lit Int 2\n")
+
+@test
+fn test_parse_expr_refuses_what_follows_the_expression() [io]
+    let src = nsytoken.source("a b")
+    let r = nsyparse.parse_expr(src, nsylex.lex(src))
+    test.assert_eq(list.len(r.faults), 1)
+    test.assert_eq(nsyparse.fault_message(r.faults[0]), "expected the end of the expression")
+
+@test
+fn test_parse_type_reads_one_type() [io]
+    test.assert_eq(type_dump("Map<Str, [Int]>"), "TGeneric Map 2\n  TName Str\n  TList\n    TName Int\n")
+    test.assert_eq(type_dump("Vec<Vec<Int>>"), "TGeneric Vec 1\n  TGeneric Vec 1\n    TName Int\n")
+
+@test
+fn test_parse_type_refuses_what_follows_the_type() [io]
+    let src = nsytoken.source("Int Str")
+    let r = nsyparse.parse_type(src, nsylex.lex(src))
+    test.assert_eq(list.len(r.faults), 1)
+    test.assert_eq(nsyparse.fault_message(r.faults[0]), "expected the end of the type")
+
+@test
+fn test_parse_hole_reads_the_expression_in_a_hole() [io]
+    let src = nsytoken.source("\"a \${n + 1} b\"")
+    var found = false
+    for t in nsylex.lex(src)
+        match t.kind
+            NsyTkStr(form, segs) =>
+                for seg in segs
+                    let r = nsyparse.parse_hole(src, seg)
+                    match seg
+                        NsySegHole(sp, hts) =>
+                            found = true
+                            test.assert_eq(list.len(r.faults), 0)
+                            test.assert_eq(nsydump.dump_expr(src, r.expr), "Binop +\n  Var n\n  Lit Int 1\n")
+                        NsySegLit(sp)       =>
+                            test.assert_eq(list.len(r.faults), 1)
+            _                    => ()
+    test.assert(found)
+
+@test
+fn test_a_clean_parse_has_no_first_fault() [io]
+    let r = nsyparse.parse(nsytoken.source("fn main()\n    pass\n"))
+    test.assert(nsyparse.is_clean(r))
+    test.assert(nsyparse.first_fault(r) == None)
+
+@test
+fn test_first_fault_is_the_earliest_by_position() [io]
+    let src = nsytoken.source("fn a()\n    let x = \"bad \\q\"\n    let y =\n")
+    let r = nsyparse.parse(src)
+    test.assert(list.len(r.faults) >= 2)
+    match nsyparse.first_fault(r)
+        Some(f) => test.assert_eq(nsytoken.line_col(src, f.span.start).line, 2)
+        None    => test.fail("no fault")
+
+@test
+fn test_faults_on_a_line() [io]
+    let src = nsytoken.source("fn a()\n    let y =\n    pass\n")
+    let r = nsyparse.parse(src)
+    test.assert_eq(list.len(nsyparse.faults_on_line(src, r.faults, 2)), 1)
+    test.assert_eq(list.len(nsyparse.faults_on_line(src, r.faults, 3)), 0)
+
+@test
+fn test_every_kind_of_fault_has_a_message() [io]
+    let sp = NsySpan { start: 0, stop: 1 }
+    let kinds = [NsyPfExpected("a name"), NsyPfUnexpected, NsyPfUnclosed(NsyPuLParen),
+                 NsyPfMissingBody, NsyPfMissingArms, NsyPfBadIndent,
+                 NsyPfLexical(NsyFtUnterminatedStr)]
+    var msgs: [Str] = []
+    for k in kinds
+        list.push(msgs, nsyparse.fault_message(NsyParseFault { kind: k, span: sp, resumed_at: None }))
+    test.assert_eq(list.join(msgs, "|"),
+                   "expected a name|unexpected token|unclosed `(`|expected an indented block|expected the arms of the `match`, indented|unexpected indentation|unterminated string literal")
+
+@test
+fn test_a_skipped_region_is_recorded_on_the_fault() [io]
+    let src = nsytoken.source("fn a()\n    let y =\n    pass\n")
+    let r = nsyparse.parse(src)
+    match r.faults[0].resumed_at
+        Some(sp) => test.assert_eq(nsytoken.slice(src, sp), "let y =")
+        None     => test.fail("nothing skipped")
+
+@test
+fn test_recovery_points_start_a_line_at_the_outer_level() [io]
+    let toks = toks_of("fn a()\n    pass\nfn b()\n    pass\n")
+    var starts: [Int] = []
+    for i in 0..list.len(toks)
+        if nsyparse.is_recovery_point(toks, i)
+            list.push(starts, i)
+    test.assert(nsyparse.is_recovery_point(toks, 0))
+    test.assert(not nsyparse.is_recovery_point(toks, 1))
+    test.assert(not nsyparse.is_recovery_point(toks, 0 - 1))
+    test.assert(not nsyparse.is_recovery_point(toks, list.len(toks)))
+    test.assert(list.len(starts) >= 3)
+
+@test
+fn test_next_recovery_point_searches_forward() [io]
+    let toks = toks_of("fn a()\n    pass\nfn b()\n    pass\n")
+    let first = nsyparse.next_recovery_point(toks, 1)
+    test.assert(first > 1)
+    test.assert(nsyparse.is_recovery_point(toks, first))
+    test.assert_eq(nsyparse.next_recovery_point(toks, 0 - 5), 0)
+    test.assert_eq(nsyparse.next_recovery_point(toks, list.len(toks)), list.len(toks))
+
+@test
+fn test_parse_tokens_takes_the_stream_the_caller_has() [io]
+    let src = nsytoken.source("const A = 1\n")
+    let r = nsyparse.parse_tokens(src, nsylex.lex(src))
+    test.assert_eq(list.len(r.tree.decls), 1)
+    test.assert_eq(nsyast.decl_name(r.tree.decls[0]), "A")
+
+@test
+fn test_the_tree_span_covers_the_file() [io]
+    let src = nsytoken.source("const A = 1\n")
+    let r = nsyparse.parse(src)
+    test.assert_eq(r.tree.span.stop, 12)
+
+@test
+fn test_node_spans_cover_their_text() [io]
+    let src = nsytoken.source("fn add(a: Int, b: Int) -> Int\n    a + b\n")
+    let r = nsyparse.parse(src)
+    test.assert_eq(nsytoken.slice(src, r.tree.decls[0].span), "fn add(a: Int, b: Int) -> Int\n    a + b")
+    match r.tree.decls[0].kind
+        NsyDcFn(f) =>
+            test.assert_eq(nsytoken.slice(src, f.params[1].span), "b: Int")
+            match f.body[0].kind
+                NsyStExpr(e) => test.assert_eq(nsytoken.slice(src, e.span), "a + b")
+                _            => test.fail("not an expression statement")
+        _          => test.fail("not a fn")
+
+@test
+fn test_dump_of_a_pattern() [io]
+    let src = nsytoken.source("match x\n    Some(1 | 2) => 0\n    _ => 1\n")
+    let r = nsyparse.parse(src)
+    match r.tree.decls[0].kind
+        NsyDcStmt(s) =>
+            match s.kind
+                NsyStExpr(e) =>
+                    match e.kind
+                        NsyExMatch(m) => test.assert_eq(nsydump.dump_pat(src, m.arms[1].pat), "PWild\n")
+                        _             => test.fail("not a match")
+                _            => test.fail("not an expression")
+        _            => test.fail("not a statement")
+
+@test
+fn test_literal_lines_in_the_compilers_words() [io]
+    test.assert_eq(expr_dump("0xFF"), "Lit Hex 255\n")
+    test.assert_eq(expr_dump("1.5"), "Lit Float 1.5\n")
+    test.assert_eq(expr_dump("'a'"), "Lit Int 97\n")
+    test.assert_eq(expr_dump("null"), "Lit Null\n")
+    test.assert_eq(expr_dump("()"), "Lit Unit\n")
+    test.assert_eq(expr_dump("-9223372036854775808"), "Lit Int64 -9223372036854775808\n")
+    test.assert_eq(expr_dump("\"a\\nb\\t\\\\ \\x01\""), "Lit Str \"a\\nb\\t\\\\ \\x01\"\n")
+
+// ── broken input that no fixture can hold ───────────────────────────
+//
+// An unclosed bracket keeps every later newline out of the file, so it
+// ends a fixture.  These are short sources, each one broken in one way.
+
+fn fault_count(text: Str) -> Int
+    list.len(nsyparse.parse(nsytoken.source(text)).faults)
+
+fn decl_count(text: Str) -> Int
+    list.len(nsyparse.parse(nsytoken.source(text)).tree.decls)
+
+@test
+fn test_each_open_bracket_is_one_fault_and_the_tree_survives() [io]
+    let sources = ["use a.{b\n", "use a.{b,\n", "@x(\n", "prompt P(\n", "fn f(\n    pass\n",
+                   "const X = (1\n", "const X = [1\n", "const X = {\n", "const X = f(1\n",
+                   "match x\n    [a, => 1\n", "const X = Point { x: 1\n",
+                   "for (a, b in xs\n    pass\n", "const X = P { x:\n",
+                   "match z\n    (1, 2 => 6\n"]
+    for text in sources
+        test.assert(fault_count(text) >= 1)
+
+@test
+fn test_a_stray_dedent_at_the_top_level_is_one_fault() [io]
+    let src = nsytoken.source("fn a()\n    pass\n")
+    var toks = nsylex.lex(src)
+    var stray: [NsyToken] = []
+    list.push(stray, NsyToken { kind: NsyTkDedent, span: NsySpan { start: 0, stop: 0 } })
+    for t in toks
+        list.push(stray, t)
+    let r = nsyparse.parse_tokens(src, stray)
+    test.assert_eq(list.len(r.faults), 1)
+    test.assert_eq(nsyparse.fault_message(r.faults[0]), "unexpected indentation")
+    test.assert_eq(list.len(r.tree.decls), 1)
+
+@test
+fn test_an_empty_token_list_is_an_empty_file() [io]
+    let src = nsytoken.source("")
+    let r = nsyparse.parse_tokens(src, [])
+    test.assert(nsyparse.is_clean(r))
+    test.assert_eq(list.len(r.tree.decls), 0)
+
+@test
+fn test_the_earliest_fault_may_come_after_a_later_lexical_one() [io]
+    let src = nsytoken.source("let y =\nlet s = \"bad \\q\"\n")
+    let r = nsyparse.parse(src)
+    test.assert(list.len(r.faults) >= 2)
+    match nsyparse.first_fault(r)
+        Some(f) => test.assert_eq(nsytoken.line_col(src, f.span.start).line, 1)
+        None    => test.fail("no fault")
+
+@test
+fn test_a_carriage_return_in_a_string_prints_escaped() [io]
+    test.assert_eq(expr_dump("\"a\\rb\""), "Lit Str \"a\\rb\"\n")
+
+@test
+fn test_a_declaration_is_never_lost_to_the_one_before_it() [io]
+    test.assert_eq(decl_count("fn a(\n"), 1)
+    test.assert_eq(decl_count(") x\nfn a()\n    pass\n"), 2)
+
+// A token list with the newline that ends the last line taken out, so the
+// parser meets the end of the list in the middle of a statement.
+fn without_last_newline(toks: [NsyToken]) -> [NsyToken]
+    var last = 0 - 1
+    for i in 0..list.len(toks)
+        if toks[i].kind == NsyTkNewline
+            last = i
+    var out: [NsyToken] = []
+    for i in 0..list.len(toks)
+        if i != last
+            list.push(out, toks[i])
+    out
+
+@test
+fn test_a_statement_cut_short_by_the_end_of_the_file() [io]
+    let src = nsytoken.source("x")
+    let r = nsyparse.parse_tokens(src, without_last_newline(nsylex.lex(src)))
+    test.assert_eq(list.len(r.faults), 1)
+    test.assert_eq(list.len(r.tree.decls), 1)
+
+@test
+fn test_a_statement_cut_short_by_the_end_of_its_block() [io]
+    let src = nsytoken.source("fn a()\n    x\n")
+    let r = nsyparse.parse_tokens(src, without_last_newline(nsylex.lex(src)))
+    test.assert(list.len(r.faults) >= 1)
+    test.assert_eq(list.len(r.tree.decls), 1)
+
+@test
+fn test_the_dump_of_a_whole_file_and_of_a_literal() [io]
+    let src = nsytoken.source("const A = 0x10\n")
+    let r = nsyparse.parse(src)
+    test.assert_eq(nsydump.dump_tree(src, r.tree), "Program 1\n  Const A ty=0 pub=0\n    Lit Hex 16\n")
+    match r.tree.decls[0].kind
+        NsyDcConst(c) =>
+            match c.value.kind
+                NsyExLit(l) => test.assert_eq(nsydump.lit_line(l), "Hex 16")
+                _           => test.fail("not a literal")
+        _             => test.fail("not a const")

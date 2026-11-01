@@ -106,6 +106,42 @@ Changed, breaking against the planned interface:
   `decl_annots` answers a `readonly` list. `nsyast.lit_text` is new.
   `type_text` shows a heapless capacity that is not an integer literal as `_`.
 
+### The parser (`nsyparse`) and the tree as text (`nsydump`)
+
+`nsyparse` is implemented: the whole grammar of `compiler/lib/parser.mly`,
+declarations, statements, expressions, patterns and types, the embedded
+declarations (`error_kind`, `state_machine`, `register`, `peripheral`,
+`memory_map`, `vector_table`, `bsp`, `prompt`, `static`, `frame`) and `asm`,
+`system`, `wrapping` and `unsafe_discharge` blocks. It is a recursive-descent
+parser over the token stream, written afresh for the tree of `nsyast` and
+guided by `orbit/novo-front/src/parser.nv`; that program builds the
+compiler's lowered tree as text and covers a subset, and this one covers the
+grammar and keeps the written form.
+
+It never answers "no tree". A fault is recorded, the statement, declaration or
+match arm it broke becomes an error node covering the lines that were skipped,
+and parsing resumes at the next line at the same level. The fault says how
+much was skipped (`resumed_at`).
+
+`nsydump` is new, beyond the planned interface: the tree as indented text in the
+line format of `novo parse --ast`, which the suites compare trees by and
+`tests/diff_corpus.py` compares with the compiler's. It is in `src/` because a
+test suite cannot import a helper that sits beside it in `tests/`.
+
+Changed against the planned `nsyparse` interface:
+
+- `parse_expr` and `parse_type` answer `NsyExprResult` and `NsyTypeResult`
+  with the faults; what follows the construct, a newline aside, is a fault.
+- `parse_hole` takes the `NsyStrSeg` and parses its tokens, which the lexer
+  already holds in file coordinates. A literal run is a fault.
+- `NsyParseKind` is as planned. `NsyPfUnexpected` is declared and not
+  produced; the parser says what it expected.
+
+Agreement with the compiler: the declarations and the counts of the nodes the
+compiler's lowering leaves alone agree with `novo parse --ast` over the
+repository's `.nv` files the compiler accepts, and no clean file gets a fault.
+The numbers are in the commit message.
+
 ### Known
 
 - `Vec[`, `Deque[`, `String[` and `Map[` are an identifier and a bracket

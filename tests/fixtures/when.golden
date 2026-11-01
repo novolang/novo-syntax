@@ -1,0 +1,36 @@
+Program 7
+  When
+    Field STATS
+      Var cfg
+  Fn stats async=0 const=0 tparams=- params=1 ret=1 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+    Param used mut=0 default=0
+      TName Int
+    Ret
+      TName Int
+    Body 1
+      ExprStmt
+        Var used
+  When
+    Unop not
+      Field STATS
+        Var cfg
+  Fn stats async=0 const=0 tparams=- params=1 ret=1 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+    Param used mut=0 default=0
+      TName Int
+    Ret
+      TName Int
+    Body 1
+      ExprStmt
+        Lit Int 0
+  When
+    Binop and
+      Field b
+        Var a
+      Field d
+        Var c
+  Const LIMIT ty=0 pub=0
+    Lit Int 1
+  Fn bare_annotation async=0 const=0 tparams=- params=0 ret=0 ro=0 effs=- effw=0 annots=1 pub=0 body=1
+    Annot when 0
+    Body 1
+      Pass

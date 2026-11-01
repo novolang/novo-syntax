@@ -1,0 +1,4 @@
+// A file that opens with something no declaration starts with.
+) oops
+fn a()
+    pass

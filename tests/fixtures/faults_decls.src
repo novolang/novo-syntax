@@ -1,0 +1,79 @@
+// Broken declarations.  Each is skipped to the end of its block.
+
+fn (x)
+    pass
+
+fn ok1()
+    pass
+
+struct
+    a: Int
+
+struct S2
+    1: Int
+    b: Int
+
+enum
+    A
+
+enum E2
+    1
+    B
+
+trait
+    fn x(self)
+
+trait T2
+    fn
+    fn y(self)
+
+impl
+    pass
+
+impl X for
+    pass
+
+impl Y for Z
+    let x = 1
+    fn m(self)
+        pass
+
+use
+use a.
+
+const
+const X
+const Y = 
+alias
+alias A
+alias B = 
+type T = Int
+
+static S
+static S2: [u8; ]
+static S3: [u16; 4]
+
+frame F = 
+@
+@ok
+type X = Int
+@ok
+x
+
+pub
+pub pub fn z()
+    pass
+pub let x = 1
+@ann
+pub impl X for Y
+@ann
+impl X for Y
+    pass
+@ann
+const K = 1
+@ann(null)
+fn n()
+    pass
+
+fn ok2()
+    pass

@@ -1,0 +1,570 @@
+Program 10
+  Fn literals async=0 const=0 tparams=- params=0 ret=0 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+    Body 15
+      Let a mut=0 ty=0
+        Lit Int 42
+      Let b mut=0 ty=0
+        Lit Hex 255
+      Let c mut=0 ty=0
+        Lit Int 170
+      Let d mut=0 ty=0
+        Lit Int 1000
+      Let e mut=0 ty=0
+        Lit Float 3.1400000000000001
+      Let f mut=0 ty=0
+        Lit Float 1000
+      Let g mut=0 ty=0
+        Lit Str "plain "quoted" \n text"
+      Let h mut=0 ty=0
+        Lit Int 120
+      Let i mut=0 ty=0
+        Lit Bool 1
+      Let j mut=0 ty=0
+        Lit Bool 0
+      Let k mut=0 ty=0
+        Lit Null
+      Let l mut=0 ty=0
+        Lit Unit
+      Let m mut=0 ty=0
+        Lit Int64 -9223372036854775808
+      Let n mut=0 ty=0
+        Lit Int 9223372036854775807
+      Let o mut=0 ty=0
+        Lit Str "\ntriple\n  quoted\n"
+  Fn operators async=0 const=0 tparams=- params=3 ret=0 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+    Param a mut=0 default=0
+      TName Int
+    Param b mut=0 default=0
+      TName Int
+    Param ok mut=0 default=0
+      TName Bool
+    Body 18
+      Let s1 mut=0 ty=0
+        Binop -
+          Binop +
+            Var a
+            Var b
+          Binop %
+            Binop /
+              Binop *
+                Var a
+                Var b
+              Var a
+            Var b
+      Let s2 mut=0 ty=0
+        Binop >>>
+          Binop >>
+            Binop <<
+              Var a
+              Lit Int 2
+            Lit Int 1
+          Lit Int 3
+      Let s3 mut=0 ty=0
+        Binop |
+          Binop &
+            Var a
+            Var b
+          Binop ^
+            Var a
+            Var b
+      Let s4 mut=0 ty=0
+        Binop or
+          Binop and
+            Binop ==
+              Var a
+              Var b
+            Binop !=
+              Var a
+              Var b
+          Binop <
+            Var a
+            Var b
+      Let s5 mut=0 ty=0
+        Binop or
+          Binop and
+            Binop <=
+              Var a
+              Var b
+            Binop >
+              Var a
+              Var b
+          Binop >=
+            Var a
+            Var b
+      Let s6 mut=0 ty=0
+        Unop not
+          Var ok
+      Let s7 mut=0 ty=0
+        Unop not
+          Var ok
+      Let s8 mut=0 ty=0
+        Unop -
+          Var a
+      Let s9 mut=0 ty=0
+        Unop ~
+          Var a
+      Let t1 mut=0 ty=0
+        Binop ..
+          Var a
+          Var b
+      Let t2 mut=0 ty=0
+        Binop ..=
+          Var a
+          Var b
+      Let t3 mut=0 ty=0
+        NullCoal
+          Var a
+          Var b
+      Let t4 mut=0 ty=0
+        Pipe
+          Pipe
+            Var a
+            Var f
+          Var g
+      Let t5 mut=0 ty=0
+        Cast
+          Var a
+          TName Float
+      Let t6 mut=0 ty=0
+        Binop *
+          Paren
+            Binop +
+              Var a
+              Var b
+          Var a
+      Let t7 mut=0 ty=0
+        Unop not
+          Binop ==
+            Var a
+            Var b
+      Let t8 mut=0 ty=0
+        Bang
+          Var x
+      Let t9 mut=0 ty=0
+        Unop *
+          Var p
+  Fn access async=0 const=0 tparams=- params=3 ret=0 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+    Param xs mut=0 default=0
+      TList
+        TName Int
+    Param t mut=0 default=0
+      TTuple 2
+        TName Int
+        TName Int
+    Param o mut=0 default=0
+      TOpt
+        TName Point
+    Body 16
+      Let a mut=0 ty=0
+        Field 0
+          Var t
+      Let b mut=0 ty=0
+        SafeField x
+          Var o
+      Let c mut=0 ty=0
+        Index
+          Var xs
+          Lit Int 0
+      Let d mut=0 ty=0
+        Slice lo=1 hi=1 step=0
+          Var xs
+          Lit Int 1
+          Lit Int 3
+      Let e mut=0 ty=0
+        Slice lo=0 hi=1 step=0
+          Var xs
+          Lit Int 3
+      Let f mut=0 ty=0
+        Slice lo=1 hi=0 step=0
+          Var xs
+          Lit Int 1
+      Let g mut=0 ty=0
+        Slice lo=0 hi=0 step=0
+          Var xs
+      Let h mut=0 ty=0
+        Slice lo=0 hi=0 step=1
+          Var xs
+          Lit Int 2
+      Let i mut=0 ty=0
+        Slice lo=1 hi=1 step=1
+          Var xs
+          Lit Int 1
+          Lit Int 5
+          Lit Int 2
+      Let j mut=0 ty=0
+        Slice lo=1 hi=0 step=1
+          Var xs
+          Lit Int 1
+          Lit Int 2
+      Let k mut=0 ty=0
+        Call 0
+          Field len
+            Field name
+              Var o
+      Let l mut=0 ty=0
+        Call 2
+          Var f
+          Arg label=- var=0
+            Lit Int 1
+          Arg label=- var=0
+            Lit Int 2
+      Let m mut=0 ty=0
+        Call 2
+          Var f
+          Arg label=x var=0
+            Lit Int 1
+          Arg label=y var=0
+            Lit Int 2
+      Let n mut=0 ty=0
+        Call 1
+          Var f
+          Arg label=- var=1
+            Var buffer
+      Let q mut=0 ty=0
+        Call 1
+          Var f
+          Arg label=label var=1
+            Var buffer
+      Let r mut=0 ty=0
+        Field x
+          Field origin
+            Var geo
+  Fn literals_of_compounds async=0 const=0 tparams=- params=0 ret=0 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+    Body 12
+      Let a mut=0 ty=0
+        Tuple 3
+          Lit Int 1
+          Lit Int 2
+          Lit Int 3
+      Let b mut=0 ty=0
+        Tuple 2
+          Lit Int 1
+          Lit Int 2
+      Let c mut=0 ty=0
+        ListLit 3
+          Lit Int 1
+          Lit Int 2
+          Lit Int 3
+      Let d mut=0 ty=0
+        ListLit 0
+      Let e mut=0 ty=0
+        ListLit 3
+          Lit Int 1
+          Unop ...
+            Var rest
+          Lit Int 9
+      Let f mut=0 ty=0
+        StructLit Point 2
+          SField x
+            Lit Int 1
+          SField y
+            Lit Int 2
+      Let g mut=0 ty=0
+        StructLit geo.Point 2
+          SField x
+            Lit Int 1
+          SField y
+            Lit Int 2
+      Let h mut=0 ty=0
+        StructLit Empty 0
+      Let i mut=0 ty=0
+        ListComp guard=0
+          Binop *
+            Var x
+            Lit Int 2
+          PVar x
+          Var xs
+      Let j mut=0 ty=0
+        ListComp guard=1
+          Binop *
+            Var x
+            Lit Int 2
+          PVar x
+          Var xs
+          Binop >
+            Var x
+            Lit Int 0
+      Let k mut=0 ty=0
+        ListComp guard=0
+          Tuple 2
+            Var a
+            Var b
+          PTuple 2
+            PVar a
+            PVar b
+          Var pairs
+      Let l mut=0 ty=0
+        Paren
+          Lit Int 7
+  Fn lambdas async=0 const=0 tparams=- params=0 ret=0 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+    Body 10
+      Let a mut=0 ty=0
+        Lambda params=x parens=0 body=expr
+          Binop +
+            Var x
+            Lit Int 1
+      Let b mut=0 ty=0
+        Lambda params=x parens=1 body=expr
+          Binop +
+            Var x
+            Lit Int 1
+      Let c mut=0 ty=0
+        Lambda params=x,y parens=1 body=expr
+          Binop +
+            Var x
+            Var y
+      Let d mut=0 ty=0
+        Lambda params=- parens=1 body=expr
+          Lit Int 42
+      Let e mut=0 ty=0
+        Lambda params=_ parens=0 body=expr
+          Lit Int 0
+      Let f mut=0 ty=0
+        Lambda params=_ parens=1 body=expr
+          Lit Int 0
+      Let g mut=0 ty=0
+        Call 1
+          Field map
+            Var xs
+          Arg label=- var=0
+            Lambda params=x parens=0 body=expr
+              Binop *
+                Var x
+                Lit Int 2
+      Let h mut=0 ty=0
+        Lambda params=x parens=0 body=block
+          Let y mut=0 ty=0
+            Binop *
+              Var x
+              Lit Int 2
+          ExprStmt
+            Binop +
+              Var y
+              Lit Int 1
+      Let i mut=0 ty=0
+        Lambda params=a,b parens=1 body=block
+          ExprStmt
+            Binop +
+              Var a
+              Var b
+      Let j mut=0 ty=0
+        Call 1
+          Field map
+            Var xs
+          Arg label=- var=0
+            Lambda params=v parens=0 body=block
+              ExprStmt
+                Binop +
+                  Var v
+                  Lit Int 1
+  Fn conditionals async=0 const=0 tparams=- params=1 ret=0 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+    Param n mut=0 default=0
+      TName Int
+    Body 6
+      Let a mut=0 ty=0
+        Ternary elifs=0
+          Binop >
+            Var n
+            Lit Int 0
+          Lit Int 1
+          Lit Int 2
+      Let b mut=0 ty=0
+        Ternary elifs=1
+          Binop >
+            Var n
+            Lit Int 0
+          Lit Int 1
+          Elif
+            Binop <
+              Var n
+              Lit Int 0
+            Lit Int 2
+          Lit Int 3
+      Let c mut=0 ty=0
+        Ternary elifs=0
+          Binop >
+            Var n
+            Lit Int 0
+          Lit Int 1
+          Ternary elifs=0
+            Binop <
+              Var n
+              Lit Int 0
+            Lit Int 2
+            Lit Int 3
+      Let d mut=0 ty=0
+        If branches=1
+          Cond
+            Binop >
+              Var n
+              Lit Int 0
+          Then 1
+            ExprStmt
+              Lit Int 1
+          Else
+            Body 1
+              ExprStmt
+                Lit Int 2
+      Let e mut=0 ty=0
+        Match 5
+          Var n
+          Arm guard=0
+            PLit Int 0
+            Body expr
+              Lit Str "zero"
+          Arm guard=0
+            POr 2
+              PLit Int 1
+              PLit Int 2
+            Body expr
+              Lit Str "few"
+          Arm guard=0
+            PRange Int 3 Int 9 inc=1
+            Body expr
+              Lit Str "some"
+          Arm guard=1
+            PVar k
+            Binop >
+              Var k
+              Lit Int 100
+            Body expr
+              Lit Str "many"
+          Arm guard=0
+            PWild
+            Body expr
+              Lit Str "other"
+      Let f mut=0 ty=0
+        Loop 1
+          Break v=1
+            Lit Int 5
+  Fn interpolation async=0 const=0 tparams=- params=2 ret=0 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+    Param name mut=0 default=0
+      TName Str
+    Param n mut=0 default=0
+      TName Int
+    Body 8
+      Let a mut=0 ty=0
+        Interp 2
+          IPLit "hello "
+          IPExpr spec=-
+            Var name
+      Let b mut=0 ty=0
+        Interp 5
+          IPLit "a "
+          IPExpr spec=-
+            Binop +
+              Var n
+              Lit Int 1
+          IPLit " b "
+          IPExpr spec=-
+            Var name
+          IPLit " c"
+      Let c mut=0 ty=0
+        Interp 3
+          IPLit "pad "
+          IPExpr spec=>5
+            Var n
+          IPLit " end"
+      Let d mut=0 ty=0
+        Interp 2
+          IPLit "pair "
+          IPExpr spec=-
+            Tuple 2
+              Var n
+              Var n
+      Let e mut=0 ty=0
+        Lit Str "dollar $ and ${literal}"
+      Let f mut=0 ty=0
+        Interp 3
+          IPExpr spec=-
+            Var name
+          IPLit " and "
+          IPExpr spec=-
+            Var n
+      Let g mut=0 ty=0
+        Interp 3
+          IPLit "call "
+          IPExpr spec=-
+            Call 1
+              Var len
+              Arg label=- var=0
+                Var name
+          IPLit " done"
+      Let h mut=0 ty=0
+        Interp 3
+          IPLit "\n        multi "
+          IPExpr spec=-
+            Var name
+          IPLit "\n        "
+  Fn awaiting async=0 const=0 tparams=- params=0 ret=0 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+    Body 2
+      Let a mut=0 ty=0
+        Await
+          Call 1
+            Var fetch
+            Arg label=- var=0
+              Lit Int 1
+      Let b mut=0 ty=0
+        Binop +
+          Await
+            Call 1
+              Var fetch
+              Arg label=- var=0
+                Await
+                  Call 0
+                    Var g
+          Lit Int 1
+  Fn qualified async=0 const=0 tparams=- params=0 ret=0 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+    Body 4
+      Let a mut=0 ty=0
+        Call 1
+          Field println
+            Var io
+          Arg label=- var=0
+            Lit Str "x"
+      Let b mut=0 ty=0
+        StructLit mod.Inner 1
+          SField index
+            Lit Int 1
+      Let c mut=0 ty=0
+        Field field
+          Var self
+      Let d mut=0 ty=0
+        Field led
+          Field board
+            Var bsp
+  Fn match_as_argument async=0 const=0 tparams=- params=1 ret=0 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+    Param x mut=0 default=0
+      TName Int
+    Body 3
+      ExprStmt
+        Call 1
+          Var foo
+          Arg label=- var=0
+            Match 2
+              Var x
+              Arm guard=0
+                PLit Int 0
+                Body expr
+                  Lit Str "zero"
+              Arm guard=0
+                PWild
+                Body expr
+                  Lit Str "other"
+      ExprStmt
+        Call 1
+          Var bar
+          Arg label=label var=0
+            Match 2
+              Var x
+              Arm guard=0
+                PLit Int 0
+                Body expr
+                  Lit Int 1
+              Arm guard=0
+                PWild
+                Body expr
+                  Lit Int 2
+      Let n2 mut=0 ty=0
+        Unop -
+          Lit Int 5

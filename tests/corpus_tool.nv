@@ -1,0 +1,34 @@
+// parse_corpus.nv — parse every file named in a list, one path per line,
+// and say which ones the parser found a fault in.
+//
+//   novo run tests/tools/parse_corpus.nv -- LIST
+//
+// Prints `OK <path>` for a clean parse and `FAULT <path> <line>:<col>
+// <message>` for the first fault of any other.  The last line is the
+// totals.
+
+use std.str
+use std.fs
+use std.env
+use nsytoken
+use nsyparse
+
+fn main() [io, fs]
+    let args = env.args()
+    let names = str.split(fs.read(args[1]) ?? "", "\n")
+    var clean = 0
+    var bad = 0
+    for name in names
+        if name != ""
+            let text = fs.read(name) ?? ""
+            let src = nsytoken.source(text)
+            let r = nsyparse.parse(src)
+            match nsyparse.first_fault(r)
+                Some(f) =>
+                    let lc = nsytoken.line_col(src, f.span.start)
+                    println("FAULT ${name} ${lc.line}:${lc.col} ${nsyparse.fault_message(f)}")
+                    bad = bad + 1
+                None    =>
+                    println("OK ${name}")
+                    clean = clean + 1
+    println("clean ${clean} faulty ${bad}")
