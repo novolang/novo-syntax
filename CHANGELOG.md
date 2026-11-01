@@ -2,11 +2,12 @@
 
 ## 0.1.0 — 2026-11-01
 
-The first release with bodies: the lexer layer. `nsytoken` and `nsylex`
-are implemented, with every line under `src/` covered by the suites in
-`tests/`. The other seven modules are not implemented; their interface
-files and tests are kept in `planned/`, outside the package, so the
-release carries no `todo()` body.
+The first release with bodies. All nine layers are implemented: `nsytoken`
+and `nsylex` (the lexer), `nsyast` (the tree), `nsyparse`, `nsyprint`,
+`nsydump`, `nsyvisit` (the walker, the rewriter, the child lists), `nsycheck`
+(name resolution), `nsyeffect` (effect rows) and `nsyquery` (the editor's
+questions). Every line under `src/` is covered by the suites in `tests/`, and
+the release carries no `todo()` body.
 
 ### Added
 
@@ -177,13 +178,86 @@ hook for annotations, `visit_lit` and `visit_name`, and the walkers
 `walk_type`. No match in it has a wildcard, so a node kind added to `nsyast` is
 a compile error there. The walk is effect polymorphic.
 
-Not in this release, and kept in `planned/src/nsyrewrite.nv.planned`: the
-`NsyRewriter` trait and its post-order `rewrite_*` functions, and
-`expr_children`, `stmt_children` and `decl_bodies`.
+Added after the walker: the `NsyRewriter[e]` trait with its post-order
+`rewrite_tree`, `rewrite_decl`, `rewrite_stmts`, `rewrite_stmt`, `rewrite_expr`,
+`rewrite_pat` and `rewrite_type`, and `expr_children`, `stmt_children` and
+`decl_bodies`. The rewriter rebuilds every node kind and keeps each span; the
+embedded declarations hold no expressions and pass through. It is tested
+against the walker: over every fixture it is offered as many nodes of each
+category as the walker enters. The rewrite functions are loops and not
+`list.map`, because the rewriter is threaded through them as `var` and a
+closure cannot capture a `var`.
 
 Changed against the planned interface: `visit_name` is given the span of the
 node that carries the name, because a name is a string in the tree and has no
 span of its own.
+
+### Name resolution (`nsycheck`)
+
+`nsycheck` is implemented. `resolve` binds every name occurrence in a file to
+the declaration it names, in the order: the block's locals, the file's own
+declarations, what `use` brought in, the prelude, and the modules the table has.
+The table is an argument, and the standard library's signatures are not in the
+package: they change with each release of the compiler, so the caller supplies
+them with `table_from`. A fault does not stop the walk.
+
+Changed against the planned interface, breaking:
+
+- `NsySymbol` has `min_args` and `max_args`, the number of arguments a call may
+  pass, `-1` when the table does not know; the arity check needs them.
+- `NsySymKind` has `NsySymVar`, a `var` at file level, which `nsyeffect` charges
+  as `[mutate]`. A `let` at file level is `NsySymConst`.
+- `NsyBinding` has `is_def`, true where the occurrence is the declaration.
+- `NsyCkUnknownMethod` is gone, and `NsyCkUnknownField` covers the fields of a
+  struct literal or a struct pattern only: a field read or a method call needs
+  the receiver's type, which is the compiler's. A name after a `.` whose
+  receiver is a value is left unbound.
+- `table_from`, `symbol` and `symbol_with_effects` are new, for building a table
+  from a registry.
+- A module is known by the last segment of its path, except the dotted modules
+  of the device layers.
+
+Agreement with the compiler: over the 2,605 files of the repository that the
+compiler accepts and whose modules the standard library table covers, 2,571
+resolve with no fault, and the 100 faults in the other 34 files are names the
+supplied tables lack (the variants of built-in enums, the constants of gated
+modules) and four files under `tests/typecheck/fail` that the compiler refuses
+in full builds. Renaming one use in a file to a name nothing declares is noticed
+by both the compiler and `resolve` in 89 of 103 cases (`tests/diff_names.py`).
+
+### Effect rows (`nsyeffect`)
+
+`nsyeffect` is implemented. `rows_of` answers, for every function and method,
+the clause it wrote and the row its body costs, as a fixed point over the call
+graph. A call is charged by what it resolves to: a function of the file by its
+written or inferred row, a function of the table by the effects the caller
+recorded, a method by name and arity, a function-typed field or parameter by its
+type, a bound effect parameter by its name. A lambda is charged where it is
+written, a function named as a value as if called, a module variable as
+`mutate`, `await` as `async`, a register accessor as `hw`, and a discharge
+block erases what it names.
+
+Changed against the planned interface:
+
+- `NsyRow` has `owner`, `is_async`, `is_pub` and `is_boundary`.
+- `NsyEfMissingClause` is new: a boundary that writes no clause while its body
+  performs effects (the compiler's `E3008`). `NsyEfUndeclared` is `E3001`.
+- `discharges` answers `[NsyDischarge]`, a record of the labels and the span,
+  where the planned interface answered faults.
+
+Agreement with the compiler, by `tests/diff_effects.py` against
+`novo parse --effects` over 3,841 files of the repository: 3,635 files agree on
+every row and every `E3001`, `E3003` and `E3008`, and 29,641 of the 30,239 rows
+(98.0%) agree. The rows that differ are calls whose target only the compiler's
+typing can name (the methods of a value whose type is inferred, and the
+standard library's gated modules, which the supplied tables do not list).
+
+### The editor's questions (`nsyquery`)
+
+`nsyquery` is implemented, as planned, with two changes: `place_at` is given the
+token stream, which the caller already holds, and `fold_ranges` is given the
+source and the tokens and no tree, since folds are the blocks and brackets of
+the layout.
 
 ### Known
 

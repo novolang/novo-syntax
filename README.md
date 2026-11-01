@@ -7,13 +7,12 @@ answer here is the compiler in the
 package opens a file. Source arrives as a string the caller already holds,
 and every answer is a value.
 
-The package is being built in layers. The lexer and the types it produces are
-in this release: `nsytoken` and `nsylex`. So are the syntax tree's types and
-the functions on them, `nsyast`; the parser, `nsyparse`; the printer,
-`nsyprint`; the visitor, `nsyvisit`; and a text form of the tree, `nsydump`.
-Name resolution, the per-function effect rows, the editor queries, and the
-rewriter and child lists of the visitor are **NOT IMPLEMENTED**: their
-declarations are kept in `planned/` and are not part of the package.
+The package has these layers, each its own module. `nsytoken` and `nsylex` are
+the lexer and the types it produces. `nsyast` is the syntax tree's types and the
+functions on them, `nsyparse` the parser, `nsyprint` the printer, `nsydump` a text
+form of the tree, and `nsyvisit` the walker, the rewriter and the child lists.
+`nsycheck` resolves names, `nsyeffect` computes the effect row of every function,
+and `nsyquery` answers the questions an editor asks.
 
 ## What it is
 
@@ -92,6 +91,22 @@ fn main() [io]
     println("clean: ${nsyparse.is_clean(result)}")
 ```
 
+Names and effects take the parse and a table, here an empty one:
+
+```novo
+use nsytoken
+use nsyparse
+use nsycheck
+use nsyeffect
+
+fn main() [io]
+    let src = nsytoken.source("fn shout(s: Str)\n    println(s)\n")
+    let tree = nsyparse.parse(src).tree
+    let res = nsycheck.resolve(src, tree, nsycheck.empty_table())
+    for r in nsyeffect.rows_of(src, tree, res).rows
+        println("${r.name} ${nsyeffect.row_text(r.inferred)}")
+```
+
 Build and test with `novo pkg build` and `novo test tests`.
 
 ## What the package contains
@@ -102,7 +117,10 @@ Build and test with `novo pkg build` and `novo test tests`.
 | `nsylex` | The lexer as a value. Feed it bytes and drain the tokens they completed, or lex a whole file in one call. |
 | `nsyparse` | The parser: `parse` for a source, `parse_tokens` for a stream the caller already has, `parse_expr`, `parse_type` and `parse_hole` for one construct, the faults it records, and the recovery points an editor re-parses from. |
 | `nsyprint` | The printer: `to_source` for a file, `print_tree`, `print_decl`, `print_stmt`, `print_expr`, `print_type` and `print_pat` into a `str.builder` the caller owns, and `print_signature` for a hover. |
-| `nsyvisit` | The walker: a trait `NsyVisitor[e]` whose hooks default to descending and recording nothing, and `walk_tree`, `walk_decl`, `walk_stmts`, `walk_stmt`, `walk_expr`, `walk_pat` and `walk_type`. Every identifier is reported with its role. |
+| `nsyvisit` | The walker: a trait `NsyVisitor[e]` whose hooks default to descending and recording nothing, and `walk_tree`, `walk_decl`, `walk_stmts`, `walk_stmt`, `walk_expr`, `walk_pat` and `walk_type`. Every identifier is reported with its role. The rewriter: a trait `NsyRewriter[e]` and `rewrite_tree`, `rewrite_decl`, `rewrite_stmts`, `rewrite_stmt`, `rewrite_expr`, `rewrite_pat` and `rewrite_type`. The children of a node as lists: `expr_children`, `stmt_children` and `decl_bodies`. |
+| `nsycheck` | Name resolution. `NsySigTable`, the symbols a project and its libraries declare, which the caller builds with `table_of_tree`, `table_from`, `table_merge` and `table_add`; `resolve`, which binds every name in a file to the declaration it names and lists the faults; `binding_at` and `references_at`; and `prelude_names`. |
+| `nsyeffect` | The effect row of every function. `rows_of` answers, for each function and method, the clause it wrote and the row its body costs, with the faults; `row_of` and `row_at` find one; `union`, `difference`, `holds`, `within` and `row_text` are the algebra of labels; `check_budget` and `discharges` answer the two questions a layer rule asks. |
+| `nsyquery` | The editor's questions. `path_at`, `node_at`, `token_at`, `enclosing_fn`, `enclosing_decl` and `enclosing_body` say what is at an offset; `place_at` says what can be written there; `outline`, `fold_ranges` and `selection_ranges` summarise a file; `definitions`, `references`, `definition_at` and `rename_spans` read a resolution; `doc_comment`, `doc_text` and `doc_examples` read the comment above a declaration. |
 | `nsydump` | The tree as indented text in the line format of `novo parse --ast`, for tests and for comparing with the compiler. |
 | `nsyast` | The syntax tree as types, with a span on every node. It records the program as written, so `let (a, b) = e`, `if let` and `a <<= b` have nodes of their own. Beside the types: the effect words, the operator spellings and binding levels, the key an impl is filed under, and the accessors that answer one fact about any declaration. |
 
@@ -151,6 +169,28 @@ effect polymorphic: a visitor that writes diagnostics is charged `[io]` and a
 counter is charged nothing. A name is reported with its role (`NsyRoleDefine`,
 `NsyRoleBind`, `NsyRoleUse`, `NsyRoleType`, `NsyRoleMember`, `NsyRoleModule`,
 `NsyRoleArgLabel`) and with the span of the node that carries it.
+
+**A tool that maps a tree implements `nsyvisit.NsyRewriter[e]`.** Each method
+answers the node to put in place of the one it was given; the default answers it
+unchanged, and the rewrite still descends into it. Children are rewritten before
+the parent is offered. Every rebuilt node keeps its span.
+
+**A tool that needs to know what a name means calls `nsycheck.resolve`** with the
+tree and a table. The table is an argument: `table_of_tree` makes the part that
+comes from source, one call per file, and a caller that has the standard library's
+signatures from its own compiler makes the rest with `table_from`. A caller with
+neither passes `empty_table()` and gets everything the file declares, and a fault
+for each name it cannot find. A fault does not stop the walk. `binding_at` and
+`references_at` answer by offset.
+
+**A tool that needs the effects a function performs calls `nsyeffect.rows_of`**
+with the resolution. The standard library's rows are the `effects` of the symbols in
+the table, so a library that gains an effect changes the answer without a new
+version of this package. `check_budget` is the arithmetic of a layer rule, with
+the budget as an argument.
+
+**An editor calls `nsyquery`.** `place_at` reads the tokens and not the tree,
+because the offset a completion fires at is in a file that does not parse.
 
 ## The rules a user needs
 
@@ -202,29 +242,41 @@ counter is charged nothing. A name is reported with its role (`NsyRoleDefine`,
 14. **A printed tree parses back to itself.** `parse(print(t))` equals `t`, node
     for node, and printing that tree gives the same text again.
 
+15. **A name after a `.` whose receiver is a value is not resolved.** `p.x` and
+    `s.trim()` need the receiver's type, which is the compiler's. A module
+    (`str.trim`), an enum (`Color.Red`) and the fields of a struct literal or a
+    struct pattern are resolved, because a name decides them.
+16. **A method call is charged the methods of that name and that many
+    arguments.** When the receiver's type would pick one of them, the compiler's
+    row can be smaller than the one here.
+17. **A module is known by the last segment of its path,** except for the
+    dotted modules of the device layers (`core.rt`, `hal.uart`), which keep their
+    path. `use std.str` makes `str`.
+
 ## What is not included
 
-- **Name resolution, effect rows and editor queries.** These are **NOT
-  IMPLEMENTED**. Nor is the rewriter that maps a tree, nor the functions that
-  list a node's children; the walker is the way to traverse.
+- **Type checking.** Inference, trait selection, monomorphisation and the
+  error-type bound belong to the compiler. A package that did half of them would
+  be a second authority saying something slightly different from `novo build`.
+  Resolution stops at the names a name decides; the members of a value, the type
+  of an expression and the method a call lands on are not answered.
+- **The standard library's signatures and effect rows.** They change with each
+  release of the compiler, so they are the caller's, in the table. Nothing is
+  baked in. A name the table lacks is reported unknown.
+- **The checks the compiler makes inside its grammar actions.** A struct with no
+  fields, a member whose default is written twice, a board device line with the
+  wrong words, and the sizes of an embedded declaration are accepted here.
+  These checks are **NOT IMPLEMENTED**. The parser reads more than the compiler's
+  does: a trailing comma is accepted in every bracketed list, and a declaration
+  without its block is a declaration.
+- **Error codes.** This package mints no `E1002`-style identifiers. The compiler
+  owns that namespace.
 - **Comments in the printed text.** Comments and blank-line runs are tokens, and
   the printer takes the tree alone, so a comment does not survive being printed.
   Printing a file for any purpose that must keep its comments is not what this
   release does.
-- **The checks the compiler makes inside its grammar actions.** A struct with no
-  fields, a member whose default is written twice, a board device line with the
-  wrong words, and the sizes of an embedded declaration are accepted here. They
-  are for a checker, and the parser reads more than the compiler's does: a
-  trailing comma is accepted in every bracketed list, and a declaration without
-  its block is a declaration. Their declarations are in
-  `planned/src` and their tests in `planned/tests`.
 - **Blank lines inside brackets.** A newline inside a bracket is suppressed, so
   a blank line there is not reported as trivia. A comment there is.
-- **Type checking.** Inference, trait selection, monomorphisation and the
-  error-type bound belong to the compiler. A package that did half of them would
-  be a second authority saying something slightly different from `novo build`.
-- **Error codes.** This package mints no `E1002`-style identifiers. The compiler
-  owns that namespace.
 - **A file reader.** A caller that has a path reads it. There is deliberately no
   `lex_from<S: Read[e]>` entry point either: a span is a byte range into source
   the caller holds, so a caller that streamed bytes past this package and did
@@ -251,7 +303,10 @@ novo test tests/nsylex_edge_tests.nv     # numbers, strings, comments, faults, p
 novo test tests/nsyast_tests.nv          # the tree's functions, over values built by hand
 novo test tests/nsyparse_tests.nv        # the parser, against fixtures with golden trees
 novo test tests/nsyprint_tests.nv        # the printer, by round trip over the same fixtures
-novo test tests/nsyvisit_tests.nv        # the walker: entries match leaves, roles, pruning
+novo test tests/nsyvisit_tests.nv        # the walker, the rewriter and the child lists
+novo test tests/nsycheck_tests.nv        # tables, resolution, use, faults
+novo test tests/nsyeffect_tests.nv       # rows, the label algebra, faults, budgets
+novo test tests/nsyquery_tests.nv        # paths, places, outline, names, doc comments
 ```
 
 The vectors in the first and third suites are the reference front end's own. The
@@ -272,6 +327,14 @@ compared with `novo parse --ast`, and so was the rest of the repository:
 `python3 tests/diff_corpus.py LIST` compares, for each file in the list, the
 declarations in order (each by its word and name) and the count of each
 expression and statement word the compiler's lowering leaves alone.
+
+Three more comparisons use the compiler as the oracle. `tests/check_tool.nv`
+resolves a list of files against the compiler's own signature and prelude tables
+(`novo parse --types=stdlib` and `--types=prelude`) and prints the names it does
+not find; `tests/diff_names.py` renames one use in each file to a name nothing
+declares, and asks the compiler and this package whether they notice;
+`tests/diff_effects.py` compares the rows `rows_of` computes with
+`novo parse --effects`, row for row and diagnostic for diagnostic.
 
 ## Licence
 
