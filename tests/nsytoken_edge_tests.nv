@@ -1,0 +1,290 @@
+// nsytoken_edge_tests.nv — the tables and decoders the first suite
+// samples: every punctuation, every escape, the triple-quoted rule and
+// the positions at the edges of a source.
+//
+//   novo test tests/nsytoken_edge_tests.nv
+
+use std.str
+use std.list
+use std.test
+use nsytoken
+use nsylex
+
+fn all_puncts() -> [NsyPunct]
+    [NsyPuAmp, NsyPuAmpEq, NsyPuArrow, NsyPuAssign, NsyPuAt, NsyPuBang,
+     NsyPuCaret, NsyPuCaretEq, NsyPuColon, NsyPuComma, NsyPuDot,
+     NsyPuDotDot, NsyPuDotDotDot, NsyPuDotDotEq, NsyPuEqEq, NsyPuFatArrow,
+     NsyPuGeq, NsyPuGt, NsyPuLBrace, NsyPuLBracket, NsyPuLeq, NsyPuLParen,
+     NsyPuLt, NsyPuMinus, NsyPuMinusEq, NsyPuNeq, NsyPuNullCoal,
+     NsyPuPercent, NsyPuPercentEq, NsyPuPipe, NsyPuPipeChar, NsyPuPipeEq,
+     NsyPuPlus, NsyPuPlusEq, NsyPuPlusPlus, NsyPuQuestion, NsyPuRBrace,
+     NsyPuRBracket, NsyPuRParen, NsyPuSafeDot, NsyPuSemi, NsyPuShl,
+     NsyPuShlEq, NsyPuShr, NsyPuShr3, NsyPuShr3Eq, NsyPuShrEq, NsyPuSlash,
+     NsyPuSlashEq, NsyPuStar, NsyPuStarEq, NsyPuTilde]
+
+fn value_of(text: Str) -> ?Str
+    let src = nsytoken.source(text)
+    for t in nsylex.lex(src)
+        match t.kind
+            NsyTkStr(form, segs) =>
+                return nsytoken.str_value(src, t)
+            _                    =>
+                pass
+    None
+
+fn unescaped(text: Str) -> Str
+    let buf = str.builder_new()
+    let src = nsytoken.source(text)
+    let fault = nsytoken.unescape_into(buf, src, NsySpan { start: 0, stop: str.len(text) })
+    var out = str.builder_to_str(buf)
+    str.builder_drop(buf)
+    match fault
+        Some(fk) =>
+            out = out + "!" + nsytoken.fault_message(fk)
+        None     =>
+            pass
+    out
+
+fn escaped(text: Str) -> Str
+    let buf = str.builder_new()
+    nsytoken.escape_into(buf, text)
+    let out = str.builder_to_str(buf)
+    str.builder_drop(buf)
+    out
+
+@test
+fn test_there_are_fifty_two_punctuations_and_each_has_a_spelling() [io]
+    test.assert_eq(list.len(all_puncts()), 52)
+    var seen: [Str] = []
+    for p in all_puncts()
+        let text = nsytoken.punct_text(p)
+        test.assert(text != "")
+        test.assert(not list.contains(seen, text))
+        list.push(seen, text)
+        test.assert(nsytoken.kind_name(NsyTkPunct(p)) != "")
+
+@test
+fn test_the_continuation_set_is_the_references_exactly() [io]
+    var continuing = 0
+    for p in all_puncts()
+        if nsytoken.punct_continues_line(p)
+            continuing = continuing + 1
+    test.assert_eq(continuing, 37)
+    for p in [NsyPuAmpEq, NsyPuCaretEq, NsyPuCaret, NsyPuAmp, NsyPuPercentEq,
+              NsyPuPipeEq, NsyPuPlusEq, NsyPuPlusPlus, NsyPuMinusEq,
+              NsyPuStarEq, NsyPuSlashEq, NsyPuShl, NsyPuShlEq, NsyPuShr,
+              NsyPuShrEq, NsyPuShr3, NsyPuShr3Eq, NsyPuNullCoal, NsyPuSafeDot,
+              NsyPuDot, NsyPuPercent, NsyPuLt, NsyPuGt]
+        test.assert(nsytoken.punct_continues_line(p))
+    for p in [NsyPuComma, NsyPuSemi, NsyPuTilde, NsyPuRBrace]
+        test.assert(not nsytoken.punct_continues_line(p))
+
+@test
+fn test_the_kind_names_of_the_less_common_tokens() [io]
+    test.assert_eq(nsytoken.kind_name(NsyTkKeyword(NsyKwReadonly)), "READONLY")
+    test.assert_eq(nsytoken.kind_name(NsyTkKeyword(NsyKwWrapping)), "WRAPPING")
+    test.assert_eq(nsytoken.kind_name(NsyTkKeyword(NsyKwUnderscore)), "UNDERSCORE")
+    test.assert_eq(nsytoken.kind_name(NsyTkKeyword(NsyKwErrorKind)), "ERROR_KIND")
+    test.assert_eq(nsytoken.kind_name(NsyTkFloat(1.5)), "FLOAT")
+    test.assert_eq(nsytoken.kind_name(NsyTkFault(NsyFtTabInIndent)), "FAULT")
+    test.assert_eq(nsytoken.kind_name(NsyTkTrivia(NsyTrBlankLines)), "BLANK_LINES")
+    test.assert_eq(nsytoken.kind_name(NsyTkTrivia(NsyTrHashComment)), "COMMENT")
+    test.assert_eq(nsytoken.kind_name(NsyTkStr(NsyStrPlain, [])), "STRING")
+    test.assert_eq(nsytoken.kind_name(NsyTkStr(NsyStrTriple, [])), "STRING")
+    test.assert_eq(nsytoken.kind_name(NsyTkStr(NsyStrChar, [])), "INT")
+    let sp = NsySpan { start: 0, stop: 0 }
+    test.assert_eq(nsytoken.kind_name(NsyTkInt(5, NsyRadixDec, sp)), "INT")
+    test.assert_eq(nsytoken.kind_name(NsyTkInt(5, NsyRadixHex, sp)), "HEXINT")
+    test.assert_eq(nsytoken.kind_name(NsyTkInt(5, NsyRadixBin, sp)), "INT")
+    test.assert_eq(nsytoken.kind_name(NsyTkInt(5, NsyRadixOct, sp)), "INT")
+    test.assert_eq(nsytoken.kind_name(NsyTkInt(4611686018427387904, NsyRadixDec, sp)), "BIGINT")
+    test.assert_eq(nsytoken.kind_name(NsyTkInt(0 - 4611686018427387904, NsyRadixHex, sp)), "HEXINT")
+    test.assert_eq(nsytoken.kind_name(NsyTkInt(0 - 4611686018427387905, NsyRadixHex, sp)), "BIGINT")
+
+@test
+fn test_the_two_contextual_words_are_spelled_but_not_reserved() [io]
+    test.assert_eq(nsytoken.keyword_text(NsyKwReadonly), "readonly")
+    test.assert_eq(nsytoken.keyword_text(NsyKwWrapping), "wrapping")
+    test.assert(nsytoken.keyword_of("readonly") == None)
+    test.assert(nsytoken.keyword_of("wrapping") == None)
+
+@test
+fn test_a_source_with_no_text_has_one_empty_line() [io]
+    let src = nsytoken.source("")
+    test.assert_eq(list.len(src.line_starts), 1)
+    let lc = nsytoken.line_col(src, 0)
+    test.assert_eq(lc.line, 1)
+    test.assert_eq(lc.col, 0)
+    test.assert(nsytoken.offset_at(src, NsyLineCol { line: 1, col: 0 }) == Some(0))
+    test.assert_eq(nsytoken.slice(src, NsySpan { start: 0, stop: 0 }), "")
+
+@test
+fn test_positions_are_clamped_or_refused_at_the_edges() [io]
+    let src = nsytoken.source("ab\ncd")
+    test.case("an offset past the end is the position one past the last byte")
+    let end = nsytoken.line_col(src, 99)
+    test.assert_eq(end.line, 2)
+    test.assert_eq(end.col, 2)
+    test.case("a negative offset is the start")
+    let start = nsytoken.line_col(src, 0 - 5)
+    test.assert_eq(start.line, 1)
+    test.assert_eq(start.col, 0)
+    test.case("a line or a column that is not a place is None")
+    test.assert(nsytoken.offset_at(src, NsyLineCol { line: 0, col: 0 }) == None)
+    test.assert(nsytoken.offset_at(src, NsyLineCol { line: 1, col: 0 - 1 }) == None)
+    test.assert(nsytoken.offset_at(src, NsyLineCol { line: 3, col: 0 }) == None)
+    test.case("the column just past a line's text is a place")
+    test.assert(nsytoken.offset_at(src, NsyLineCol { line: 1, col: 2 }) == Some(2))
+    test.assert(nsytoken.offset_at(src, NsyLineCol { line: 2, col: 2 }) == Some(5))
+    test.assert(nsytoken.line_span(src, 0) == None)
+
+@test
+fn test_a_crlf_line_ends_before_the_carriage_return() [io]
+    let src = nsytoken.source("ab\r\ncd\r\n")
+    match nsytoken.line_span(src, 1)
+        Some(sp) =>
+            test.assert_eq(nsytoken.slice(src, sp), "ab")
+        None     =>
+            test.fail("line 1 exists")
+    test.assert(nsytoken.offset_at(src, NsyLineCol { line: 1, col: 3 }) == None)
+    match nsytoken.line_span(src, 3)
+        Some(sp) =>
+            test.assert_eq(nsytoken.span_len(sp), 0)
+        None     =>
+            test.fail("the empty last line exists")
+
+@test
+fn test_index_at_before_the_first_token_is_the_first_token() [io]
+    let toks = [NsyToken { kind: NsyTkIdent, span: NsySpan { start: 4, stop: 5 } },
+                NsyToken { kind: NsyTkEof, span: NsySpan { start: 5, stop: 5 } }]
+    test.assert_eq(nsytoken.index_at(toks, 0), Some(0))
+    test.assert_eq(nsytoken.index_at(toks, 5), Some(1))
+
+@test
+fn test_faults_inside_a_hole_are_found() [io]
+    let src = nsytoken.source("x = \"a\${b $ c}d\"\ny = \"\\q\"\n")
+    let found = nsytoken.faults(nsylex.lex(src))
+    test.assert_eq(list.len(found), 2)
+    test.assert_eq(nsytoken.slice(src, found[0].span), "$")
+    test.assert_eq(nsytoken.slice(src, found[1].span), "\\q")
+
+// ── escapes ─────────────────────────────────────────────────────────
+
+@test
+fn test_escape_at_decodes_each_form() [io]
+    let hex = nsytoken.escape_at("\\x41", 0, 4)
+    test.assert_eq(hex.len, 4)
+    test.assert_eq(hex.value, 65)
+    test.assert(not hex.is_scalar)
+    let uni = nsytoken.escape_at("\\u{1F600}", 0, 9)
+    test.assert_eq(uni.len, 9)
+    test.assert_eq(uni.value, 128512)
+    test.assert(uni.is_scalar)
+    let simple = nsytoken.escape_at("a\\nb", 1, 4)
+    test.assert_eq(simple.len, 2)
+    test.assert_eq(simple.value, 10)
+    test.case("a backslash with nothing after it is a fault of length one")
+    let dangling = nsytoken.escape_at("a\\", 1, 2)
+    test.assert_eq(dangling.len, 1)
+    test.assert(dangling.fault == Some(NsyFtUnknownEscape))
+    test.case("the limit cuts an escape short")
+    let cut = nsytoken.escape_at("\\x41", 0, 3)
+    test.assert(cut.fault == Some(NsyFtUnknownEscape))
+    test.assert_eq(cut.len, 2)
+
+@test
+fn test_escape_at_names_each_fault() [io]
+    test.assert(nsytoken.escape_at("\\q", 0, 2).fault == Some(NsyFtUnknownEscape))
+    test.assert(nsytoken.escape_at("\\xZZ", 0, 4).fault == Some(NsyFtUnknownEscape))
+    test.assert(nsytoken.escape_at("\\u41", 0, 4).fault == Some(NsyFtIncompleteUnicode))
+    test.assert(nsytoken.escape_at("\\u{41", 0, 5).fault == Some(NsyFtIncompleteUnicode))
+    test.assert(nsytoken.escape_at("\\u{4\"}", 0, 6).fault == Some(NsyFtIncompleteUnicode))
+    test.assert(nsytoken.escape_at("\\u{}", 0, 4).fault == Some(NsyFtBadUnicodeDigits))
+    test.assert(nsytoken.escape_at("\\u{12345678}", 0, 12).fault == Some(NsyFtBadUnicodeDigits))
+    test.assert(nsytoken.escape_at("\\u{1g}", 0, 6).fault == Some(NsyFtBadUnicodeDigits))
+    test.assert(nsytoken.escape_at("\\u{110000}", 0, 10).fault == Some(NsyFtUnicodeOutOfRange))
+    test.assert(nsytoken.escape_at("\\u{DFFF}", 0, 8).fault == Some(NsyFtUnicodeSurrogate))
+    test.assert(nsytoken.escape_at("\\u{D7FF}", 0, 8).fault == None)
+    test.assert(nsytoken.escape_at("\\u{E000}", 0, 8).fault == None)
+
+@test
+fn test_unescape_into_applies_every_escape() [io]
+    test.assert_eq(unescaped("\\n\\t\\r\\0\\a\\b\\e\\f\\v"), "\n\t\r\u{0}\u{7}\u{8}\u{1b}\u{c}\u{b}")
+    test.assert_eq(unescaped("\\\"\\'\\\\\\$"), "\"'\\$")
+    test.assert_eq(unescaped("\\x41\\u{41}\\u{e9}\\u{20AC}\\u{1F600}"), "AA\u{e9}\u{20ac}\u{1f600}")
+    test.assert_eq(unescaped("plain"), "plain")
+    test.assert_eq(unescaped(""), "")
+
+@test
+fn test_unescape_into_stops_at_the_first_fault() [io]
+    test.assert_eq(unescaped("ab\\qcd"), "ab!" + nsytoken.fault_message(NsyFtUnknownEscape))
+    test.assert_eq(unescaped("\\u{110000}"), "!" + nsytoken.fault_message(NsyFtUnicodeOutOfRange))
+
+@test
+fn test_escape_into_writes_the_shortest_spelling() [io]
+    test.assert_eq(escaped("\n\t\r"), "\\n\\t\\r")
+    test.assert_eq(escaped("\u{0}\u{7}\u{8}\u{1b}\u{c}\u{b}"), "\\0\\a\\b\\e\\f\\v")
+    test.assert_eq(escaped("\"\\"), "\\\"\\\\")
+    test.assert_eq(escaped("\u{1}\u{1f}\u{7f}"), "\\x01\\x1F\\x7F")
+    test.case("a dollar needs its escape only before a brace or a name")
+    test.assert_eq(escaped("$"), "$")
+    test.assert_eq(escaped("$ $1"), "$ $1")
+    test.assert_eq(escaped("\${x}"), "\\\${x}")
+    test.assert_eq(escaped("\$x"), "\\\$x")
+    test.assert_eq(escaped("\$_"), "\\\$_")
+    test.assert_eq(escaped("\$Q\$z"), "\\\$Q\\\$z")
+    test.case("a byte of UTF-8 text is written as it is")
+    test.assert_eq(escaped("caf\u{e9}"), "caf\u{e9}")
+    test.assert_eq(escaped(""), "")
+
+@test
+fn test_escape_into_and_unescape_into_are_inverse() [io]
+    for text in ["plain", "a\nb\tc", "q\"uote\\", "\u{1}\u{7f}", "\$x \${y} $", "caf\u{e9}\u{1f600}"]
+        test.case(text)
+        test.assert_eq(unescaped(escaped(text)), text)
+
+// ── string values ───────────────────────────────────────────────────
+
+@test
+fn test_the_value_of_a_plain_string() [io]
+    test.assert(value_of("\"a\\nb\\u{41}\"\n") == Some("a\nbA"))
+    test.assert(value_of("\"\"\n") == Some(""))
+    test.assert(value_of("'a'\n") == Some("a"))
+    test.assert(value_of("'\\n'\n") == Some("\n"))
+
+@test
+fn test_a_string_with_a_fault_has_no_value() [io]
+    test.assert(value_of("\"a\\qb\"\n") == None)
+    test.assert(value_of("\"a\${b}\"\n") == None)
+    test.assert(value_of("x\n") == None)
+
+@test
+fn test_a_triple_quoted_string_loses_its_common_indentation() [io]
+    test.assert(value_of("\"\"\"\n    a\n      b\n    \"\"\"\n") == Some("\na\n  b\n"))
+    test.assert(value_of("\"\"\"abc\"\"\"\n") == Some("abc"))
+    test.case("the first line is never measured")
+    test.assert(value_of("\"\"\"  a\n  b\n  \"\"\"\n") == Some("  a\nb\n"))
+    test.case("a blank line in the middle is not a determining line")
+    test.assert(value_of("\"\"\"\n    a\n\n    b\n    \"\"\"\n") == Some("\na\n\nb\n"))
+    test.case("the closing line anchors the rule even when it holds nothing")
+    test.assert(value_of("\"\"\"\n    a\n  \"\"\"\n") == Some("\n  a\n"))
+    test.case("a blank line with less than the width loses what it has")
+    test.assert(value_of("\"\"\"\n    a\n  \n    b\n    \"\"\"\n") == Some("\na\n\nb\n"))
+    test.case("a tab counts as one unit")
+    test.assert(value_of("\"\"\"\n\ta\n\tb\n\t\"\"\"\n") == Some("\na\nb\n"))
+    test.case("a body with no indentation is left alone")
+    test.assert(value_of("\"\"\"\na\nb\n\"\"\"\n") == Some("\na\nb\n"))
+    test.case("escapes are not applied")
+    test.assert(value_of("\"\"\"a\\nb\"\"\"\n") == Some("a\\nb"))
+
+@test
+fn test_a_triple_quoted_string_reads_crlf_as_a_newline() [io]
+    test.assert(value_of("\"\"\"\r\n  a\r\n  \"\"\"\r\n") == Some("\na\n"))
+
+@test
+fn test_every_layout_token_is_layout() [io]
+    let sp = NsySpan { start: 0, stop: 0 }
+    test.assert(nsytoken.is_layout(NsyToken { kind: NsyTkNewline, span: sp }))
+    test.assert(nsytoken.is_layout(NsyToken { kind: NsyTkIndent, span: sp }))
+    test.assert(nsytoken.is_layout(NsyToken { kind: NsyTkDedent, span: sp }))
+    test.assert(not nsytoken.is_layout(NsyToken { kind: NsyTkEof, span: sp }))

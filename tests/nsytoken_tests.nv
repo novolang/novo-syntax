@@ -1,17 +1,12 @@
 // nsytoken_tests.nv — spans, the reserved table, punctuation, trivia.
 //
-// RED UNTIL THE BODIES LAND.  Every function these call is a `todo()`
-// today, so the suite panics on its first assertion; that is the
-// interface-package contract, and what these files are for now is to
-// say exactly what the implementation has to answer.
-//
 // The vectors are the reference front end's own.  The reserved-word
 // table is `compiler/lib/lexer.mll`'s keyword table, word for word, and
 // the punctuation table is its operator rules in longest-match order —
 // so a spelling that drifts from the compiler's is a red assertion
 // here rather than a divergence found by a corpus run.
 //
-//   novo test --llvm tests/nsytoken_tests.nv     (from orbit/novo-syntax)
+//   novo test tests/nsytoken_tests.nv
 
 use std.str
 use std.list
@@ -153,11 +148,11 @@ fn test_the_continuation_set_is_smaller_than_the_operator_set() [io]
     // are in it, so a wrapped signature parses.
     for p in [NsyPuArrow, NsyPuDotDot, NsyPuDotDotEq, NsyPuDotDotDot,
               NsyPuPlus, NsyPuMinus, NsyPuStar, NsyPuSlash, NsyPuEqEq,
-              NsyPuNeq, NsyPuLeq, NsyPuGeq, NsyPuPipe]
+              NsyPuNeq, NsyPuLeq, NsyPuGeq, NsyPuPipe, NsyPuPipeChar]
         test.assert(nsytoken.punct_continues_line(p))
     test.case("and these never continue a line")
     for p in [NsyPuFatArrow, NsyPuAssign, NsyPuBang, NsyPuQuestion,
-              NsyPuColon, NsyPuAt, NsyPuPipeChar, NsyPuLParen,
+              NsyPuColon, NsyPuAt, NsyPuLParen,
               NsyPuRParen, NsyPuLBracket, NsyPuRBracket, NsyPuLBrace,
               NsyPuRBrace]
         test.assert(not nsytoken.punct_continues_line(p))

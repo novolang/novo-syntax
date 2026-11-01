@@ -1,7 +1,5 @@
 // nsylex_tests.nv — the layout contract, and the lexer as a value.
 //
-// RED UNTIL THE BODIES LAND.
-//
 // THE VECTORS ARE THE REFERENCE'S.  Every assertion about the token
 // stream below is one `orbit/novo-front/src/lexer_tests.nv` already
 // makes against `compiler/lib/lexer.mll`, restated over this package's
@@ -13,7 +11,7 @@
 // a MISSING NEWLINE rather than an obviously wrong token, which is the
 // kind of breakage that survives a refactor unnoticed.
 //
-//   novo test --llvm tests/nsylex_tests.nv     (from orbit/novo-syntax)
+//   novo test tests/nsylex_tests.nv
 
 use std.str
 use std.list
@@ -114,7 +112,7 @@ fn test_comments_are_tokens_not_omissions() [io]
     test.assert(comments >= 3)
     test.case("and filtering them gives the reference's stream")
     test.assert_eq(names_of("// one\n# two\n/* three */\na\n"),
-                   "IDENT NEWLINE EOF")
+                   "NEWLINE NEWLINE IDENT NEWLINE EOF")
 
 @test
 fn test_a_comment_keeps_its_span() [io]

@@ -1,0 +1,911 @@
+// nsylex_edge_tests.nv — the corners of the lexer the layout suite does
+// not reach: numbers, strings, characters, comments, faults, the lexer
+// fed in pieces, and the re-lex helpers.
+//
+//   novo test tests/nsylex_edge_tests.nv
+
+use std.str
+use std.list
+use std.test
+use nsytoken
+use nsylex
+
+fn toks_of(text: Str) -> [NsyToken]
+    nsylex.lex(nsytoken.source(text))
+
+// Every token's kind name, comments and faults included.
+fn all_names(text: Str) -> Str
+    let parts = list.map(toks_of(text), t => nsytoken.kind_name(t.kind))
+    str.join(parts, " ")
+
+// The kind names with trivia taken out.
+fn code_names(text: Str) -> Str
+    let parts = list.map(nsytoken.without_trivia(toks_of(text)), t => nsytoken.kind_name(t.kind))
+    str.join(parts, " ")
+
+// Each token as `NAME:spelling`, layout tokens by name alone.
+fn spelled(text: Str) -> Str
+    let src = nsytoken.source(text)
+    let sb = str.builder_new()
+    var first = true
+    for t in nsylex.lex(src)
+        if not first
+            str.builder_append(sb, " ")
+        first = false
+        str.builder_append(sb, nsytoken.kind_name(t.kind))
+        if nsytoken.span_len(t.span) > 0
+            str.builder_append(sb, ":")
+            str.builder_append(sb, nsytoken.slice(src, t.span))
+    let out = str.builder_to_str(sb)
+    str.builder_drop(sb)
+    out
+
+// The first token of the file that is not layout or trivia.
+fn first_code(text: Str) -> NsyToken
+    for t in toks_of(text)
+        if not nsytoken.is_layout(t) and not nsytoken.is_trivia(t)
+            return t
+    test.fail("no code token in the source")
+    toks_of(text)[0]
+
+fn int_value(text: Str) -> Int
+    match first_code(text).kind
+        NsyTkInt(v, radix, digits) =>
+            v
+        _                          =>
+            test.fail("the first token was not an integer")
+            0
+
+fn fault_of(text: Str) -> Str
+    var out = ""
+    for t in nsytoken.faults(toks_of(text))
+        match t.kind
+            NsyTkFault(k) =>
+                out = out + nsytoken.fault_message(k) + ";"
+            _             =>
+                pass
+    out
+
+fn has_fault(text: Str, kind: NsyFaultKind) -> Bool
+    for t in nsytoken.faults(toks_of(text))
+        if t.kind == NsyTkFault(kind)
+            return true
+    false
+
+// The stream as one string with spans, for comparing two ways of
+// getting the same tokens.
+fn canon(toks: [NsyToken]) -> Str
+    let sb = str.builder_new()
+    for t in toks
+        str.builder_append(sb, "${nsytoken.kind_name(t.kind)}@${t.span.start}-${t.span.stop} ")
+    let out = str.builder_to_str(sb)
+    str.builder_drop(sb)
+    out
+
+// The source fed in two pieces cut at `k`.
+fn two_feeds(text: Str, k: Int) -> [NsyToken]
+    let (a, ta) = nsylex.feed(nsylex.new(), str.slice(text, 0, k))
+    let (b, tb) = nsylex.feed(a, str.slice(text, k, str.len(text)))
+    let (_, tc) = nsylex.finish(b)
+    list.concat(list.concat(ta, tb), tc)
+
+fn cut_everywhere(text: Str) -> Int
+    let whole = canon(toks_of(text))
+    var bad = 0
+    var k = 0
+    while k <= str.len(text)
+        if canon(two_feeds(text, k)) != whole
+            bad = bad + 1
+        k = k + 1
+    bad
+
+// ── numbers ─────────────────────────────────────────────────────────
+
+@test
+fn test_integers_in_four_radixes() [io]
+    test.assert_eq(int_value("255\n"), 255)
+    test.assert_eq(int_value("0xFF\n"), 255)
+    test.assert_eq(int_value("0o17\n"), 15)
+    test.assert_eq(int_value("0b101\n"), 5)
+    test.assert_eq(int_value("1_000_000\n"), 1000000)
+    test.assert_eq(int_value("0x1_F\n"), 31)
+
+@test
+fn test_a_number_keeps_its_radix_and_its_digits() [io]
+    let src = nsytoken.source("0x00FF\n")
+    match toks_of("0x00FF\n")[0].kind
+        NsyTkInt(v, radix, digits) =>
+            test.assert(radix == NsyRadixHex)
+            test.assert_eq(nsytoken.slice(src, digits), "00FF")
+        _                          =>
+            test.fail("not an integer")
+    match toks_of("0o17\n")[0].kind
+        NsyTkInt(v, radix, digits) =>
+            test.assert(radix == NsyRadixOct)
+        _                          =>
+            test.fail("not an integer")
+    match toks_of("0b11\n")[0].kind
+        NsyTkInt(v, radix, digits) =>
+            test.assert(radix == NsyRadixBin)
+        _                          =>
+            test.fail("not an integer")
+    match toks_of("12\n")[0].kind
+        NsyTkInt(v, radix, digits) =>
+            test.assert(radix == NsyRadixDec)
+        _                          =>
+            test.fail("not an integer")
+
+@test
+fn test_radix_literals_are_bit_patterns() [io]
+    test.assert_eq(int_value("0xFFFFFFFFFFFFFFFF\n"), 0 - 1)
+    test.assert_eq(int_value("0x8000000000000000\n"), 0 - 9223372036854775807 - 1)
+    test.assert_eq(int_value("0o1777777777777777777777\n"), 0 - 1)
+    test.assert_eq(int_value("0b1111111111111111111111111111111111111111111111111111111111111111\n"), 0 - 1)
+    test.case("leading zeros are not significant")
+    test.assert_eq(int_value("0x00000000000000000001\n"), 1)
+    test.assert_eq(int_value("0x0\n"), 0)
+
+@test
+fn test_a_radix_literal_wider_than_64_bits_is_a_fault() [io]
+    test.assert(has_fault("0x1_0000_0000_0000_0000\n", NsyFtIntOutOfRange))
+    test.assert(has_fault("0o2000000000000000000000\n", NsyFtIntOutOfRange))
+    test.assert(has_fault("0b11111111111111111111111111111111111111111111111111111111111111111\n", NsyFtIntOutOfRange))
+    test.assert(has_fault("0o7777777777777777777777\n", NsyFtIntOutOfRange))
+    test.assert(has_fault("0o4000000000000000000000\n", NsyFtIntOutOfRange))
+
+@test
+fn test_decimal_limits() [io]
+    test.assert_eq(int_value("9223372036854775807\n"), 9223372036854775807)
+    test.assert_eq(code_names("9223372036854775807\n"), "BIGINT NEWLINE EOF")
+    test.assert_eq(code_names("4611686018427387903\n"), "INT NEWLINE EOF")
+    test.assert_eq(code_names("4611686018427387904\n"), "BIGINT NEWLINE EOF")
+    test.assert_eq(code_names("9223372036854775808\n"), "INTMINLIT NEWLINE EOF")
+    test.assert_eq(code_names("9_223_372_036_854_775_808\n"), "INTMINLIT NEWLINE EOF")
+    test.assert(has_fault("9223372036854775809\n", NsyFtIntOutOfRange))
+    test.assert(has_fault("99999999999999999999\n", NsyFtIntOutOfRange))
+
+@test
+fn test_a_hex_literal_outside_the_reference_range_is_a_bigint() [io]
+    test.assert_eq(code_names("0x4000000000000000\n"), "BIGINT NEWLINE EOF")
+    test.assert_eq(code_names("0x3FFFFFFFFFFFFFFF\n"), "HEXINT NEWLINE EOF")
+
+@test
+fn test_floats() [io]
+    test.assert_eq(code_names("1.5 2e3 1.5e-3 2E+4 10e2\n"), "FLOAT FLOAT FLOAT FLOAT FLOAT NEWLINE EOF")
+    match first_code("1.5\n").kind
+        NsyTkFloat(v) =>
+            test.assert_eq(v, 1.5)
+        _             =>
+            test.fail("not a float")
+    match first_code("2e3\n").kind
+        NsyTkFloat(v) =>
+            test.assert_eq(v, 2000.0)
+        _             =>
+            test.fail("not a float")
+
+@test
+fn test_number_boundaries_follow_the_reference() [io]
+    test.case("an underscore does not belong to a float")
+    test.assert_eq(code_names("1_000.5\n"), "INT DOT INT NEWLINE EOF")
+    test.case("the radix prefix is lowercase only")
+    test.assert_eq(code_names("0X1F\n"), "INT IDENT NEWLINE EOF")
+    test.assert_eq(code_names("0o8\n"), "INT IDENT NEWLINE EOF")
+    test.assert_eq(code_names("0xg\n"), "INT IDENT NEWLINE EOF")
+    test.assert_eq(code_names("0b2\n"), "INT IDENT NEWLINE EOF")
+    test.case("an exponent needs digits")
+    test.assert_eq(code_names("1e\n"), "INT IDENT NEWLINE EOF")
+    test.assert_eq(code_names("1e+\n"), "INT IDENT PLUS NEWLINE EOF")
+    test.assert_eq(code_names("1.\n"), "INT DOT NEWLINE EOF")
+
+@test
+fn test_a_number_at_the_end_of_a_chunk_waits() [io]
+    let (a, ta) = nsylex.feed(nsylex.new(), "x = 1")
+    test.assert_eq(list.len(ta), 2)
+    test.assert_eq(nsylex.carry_len(a), 1)
+    for rest in [".", "e", "e+", "x", "o", "b", "E"]
+        let (b, tb) = nsylex.feed(nsylex.new(), "1" + rest)
+        test.assert_eq(list.len(tb), 0)
+        test.assert_eq(nsylex.carry_len(b), 1 + str.len(rest))
+    test.case("and decided by what follows")
+    let (c, tc) = nsylex.feed(nsylex.new(), "1.")
+    let (_, td) = nsylex.feed(c, "5\n")
+    test.assert_eq(nsytoken.kind_name(td[0].kind), "FLOAT")
+    let (e, _) = nsylex.feed(nsylex.new(), "1e")
+    let (_, tf) = nsylex.feed(e, "3\n")
+    test.assert_eq(nsytoken.kind_name(tf[0].kind), "FLOAT")
+    let (g, _) = nsylex.feed(nsylex.new(), "1e+")
+    let (_, th) = nsylex.feed(g, "3\n")
+    test.assert_eq(nsytoken.kind_name(th[0].kind), "FLOAT")
+
+// ── words ───────────────────────────────────────────────────────────
+
+@test
+fn test_readonly_is_a_keyword_only_before_a_type() [io]
+    test.assert_eq(code_names("fn f() -> readonly [Int]\n"),
+        "FN IDENT LPAREN RPAREN ARROW READONLY LBRACKET IDENT RBRACKET NEWLINE EOF")
+    test.assert_eq(code_names("fn f() -> readonly Point\n"),
+        "FN IDENT LPAREN RPAREN ARROW READONLY IDENT NEWLINE EOF")
+    test.assert_eq(code_names("readonly = 1\n"), "IDENT ASSIGN INT NEWLINE EOF")
+    test.assert_eq(code_names("x.readonly [1]\n"), "IDENT DOT IDENT LBRACKET INT RBRACKET NEWLINE EOF")
+    test.assert_eq(code_names("readonly(x)\n"), "IDENT LPAREN IDENT RPAREN NEWLINE EOF")
+
+@test
+fn test_readonly_at_a_chunk_end_waits_for_the_type() [io]
+    let (a, ta) = nsylex.feed(nsylex.new(), "fn f() -> readonly  ")
+    test.assert_eq(list.len(ta), 5)
+    let (b, tb) = nsylex.feed(a, "[Int]\n")
+    test.assert_eq(nsytoken.kind_name(tb[0].kind), "READONLY")
+
+@test
+fn test_wrapping_is_a_keyword_only_alone_on_a_line() [io]
+    test.assert_eq(code_names("a\nwrapping\n    x\n"),
+        "IDENT NEWLINE WRAPPING NEWLINE INDENT IDENT NEWLINE DEDENT EOF")
+    test.assert_eq(code_names("a\nwrapping // c\n    x\n"),
+        "IDENT NEWLINE WRAPPING NEWLINE INDENT IDENT NEWLINE DEDENT EOF")
+    test.case("the first line of a file is lexed before any indentation is counted")
+    test.assert_eq(code_names("wrapping\n"), "IDENT NEWLINE EOF")
+    test.assert_eq(code_names("wrapping = 1\n"), "IDENT ASSIGN INT NEWLINE EOF")
+    test.assert_eq(code_names("f(\nwrapping\n)\n"), "IDENT LPAREN IDENT RPAREN NEWLINE EOF")
+    test.assert_eq(code_names("a\nwrapping\n"), "IDENT NEWLINE WRAPPING NEWLINE EOF")
+
+@test
+fn test_wrapping_at_a_chunk_end_waits() [io]
+    let (a, _) = nsylex.feed(nsylex.new(), "a\nwrapping")
+    test.assert(nsylex.carry_len(a) >= 8)
+    let (b, _) = nsylex.feed(a, "\n    x\n")
+    let (_, tail) = nsylex.finish(b)
+    test.assert(list.len(tail) > 0)
+    let (c, _) = nsylex.feed(nsylex.new(), "a\nwrapping  ")
+    test.assert(nsylex.carry_len(c) >= 8)
+
+@test
+fn test_the_reserved_words_and_a_hash_of_operators() [io]
+    test.assert_eq(code_names("a ?? b ?. c |> d ... e ..= f .. g\n"),
+        "IDENT NULL_COAL IDENT SAFE_DOT IDENT PIPE IDENT DOT_DOT_DOT IDENT DOT_DOT_EQ IDENT DOT_DOT IDENT NEWLINE EOF")
+    test.assert_eq(code_names("a <<= b >>= c <= d >= e == f != g\n"),
+        "IDENT SHL_EQ IDENT SHR_EQ IDENT LEQ IDENT GEQ IDENT EQ_EQ IDENT NEQ IDENT NEWLINE EOF")
+    test.assert_eq(code_names("a += b -= c *= d /= e %= f &= g |= h ^= i ++ j\n"),
+        "IDENT PLUS_EQ IDENT MINUS_EQ IDENT STAR_EQ IDENT SLASH_EQ IDENT PERCENT_EQ IDENT AMP_EQ IDENT PIPE_EQ IDENT CARET_EQ IDENT PLUS_PLUS IDENT NEWLINE EOF")
+    test.assert_eq(code_names("x ~ y @ z ; w : v ! u ? t\n"),
+        "IDENT TILDE IDENT AT IDENT SEMI IDENT COLON IDENT BANG IDENT QUESTION IDENT NEWLINE EOF")
+
+@test
+fn test_every_punctuation_lexes_to_itself() [io]
+    for p in [NsyPuAmp, NsyPuAmpEq, NsyPuArrow, NsyPuAssign, NsyPuAt, NsyPuBang,
+              NsyPuCaret, NsyPuCaretEq, NsyPuColon, NsyPuComma, NsyPuDot,
+              NsyPuDotDot, NsyPuDotDotDot, NsyPuDotDotEq, NsyPuEqEq,
+              NsyPuFatArrow, NsyPuGeq, NsyPuGt, NsyPuLeq, NsyPuLt, NsyPuMinus,
+              NsyPuMinusEq, NsyPuNeq, NsyPuNullCoal, NsyPuPercent,
+              NsyPuPercentEq, NsyPuPipe, NsyPuPipeChar, NsyPuPipeEq,
+              NsyPuPlus, NsyPuPlusEq, NsyPuPlusPlus, NsyPuQuestion,
+              NsyPuSafeDot, NsyPuSemi, NsyPuShl, NsyPuShlEq, NsyPuShr,
+              NsyPuShr3, NsyPuShr3Eq, NsyPuShrEq, NsyPuSlash, NsyPuSlashEq,
+              NsyPuStar, NsyPuStarEq, NsyPuTilde]
+        let text = "x " + nsytoken.punct_text(p) + " y\n"
+        let toks = nsytoken.without_trivia(toks_of(text))
+        test.case(text)
+        test.assert(toks[1].kind == NsyTkPunct(p))
+    for p in [NsyPuLBrace, NsyPuLBracket, NsyPuLParen]
+        let closer = nsytoken.punct_opens(p) ?? NsyPuComma
+        let text = nsytoken.punct_text(p) + nsytoken.punct_text(closer) + "\n"
+        let toks = toks_of(text)
+        test.assert(toks[0].kind == NsyTkPunct(p))
+        test.assert(toks[1].kind == NsyTkPunct(closer))
+
+@test
+fn test_an_operator_at_the_end_of_a_chunk_waits() [io]
+    let (a, ta) = nsylex.feed(nsylex.new(), "a >")
+    test.assert_eq(list.len(ta), 1)
+    let (b, tb) = nsylex.feed(a, "> b\n")
+    test.assert_eq(nsytoken.kind_name(tb[0].kind), "SHR")
+    test.case("a bracket is complete the moment it is read")
+    let (c, tc) = nsylex.feed(nsylex.new(), "f(")
+    test.assert_eq(list.len(tc), 2)
+    test.assert_eq(nsylex.bracket_depth(c), 1)
+
+@test
+fn test_a_stray_byte_is_a_fault_token() [io]
+    test.assert_eq(all_names("a $ b\n"), "IDENT FAULT IDENT NEWLINE EOF")
+    test.assert(has_fault("a ` b\n", NsyFtUnexpectedByte))
+    test.assert(has_fault("a\tb\n", NsyFtUnexpectedByte))
+    test.assert(has_fault("a\rb\n", NsyFtUnexpectedByte))
+
+// ── strings ─────────────────────────────────────────────────────────
+
+@test
+fn test_a_plain_string_is_one_literal_segment() [io]
+    let src = nsytoken.source("\"a\\nb\"\n")
+    match toks_of("\"a\\nb\"\n")[0].kind
+        NsyTkStr(form, segs) =>
+            test.assert(form == NsyStrPlain)
+            test.assert_eq(list.len(segs), 1)
+            match segs[0]
+                NsySegLit(sp)      =>
+                    test.assert_eq(nsytoken.slice(src, sp), "a\\nb")
+                NsySegHole(sp, ts) =>
+                    test.fail("a hole where there is none")
+        _                    =>
+            test.fail("not a string")
+
+@test
+fn test_an_empty_string_has_no_segments() [io]
+    match toks_of("\"\" x\n")[0].kind
+        NsyTkStr(form, segs) =>
+            test.assert_eq(list.len(segs), 0)
+        _                    =>
+            test.fail("not a string")
+    test.assert_eq(code_names("\"\"\n"), "STRING NEWLINE EOF")
+
+@test
+fn test_holes_carry_their_own_tokens_in_file_coordinates() [io]
+    let text = "x = \"a\${b + 1}c\$d\"\n"
+    let src = nsytoken.source(text)
+    var seen = 0
+    for t in toks_of(text)
+        match t.kind
+            NsyTkStr(form, segs) =>
+                test.assert_eq(list.len(segs), 4)
+                match segs[1]
+                    NsySegHole(sp, ts) =>
+                        test.assert_eq(nsytoken.slice(src, sp), "b + 1")
+                        test.assert_eq(list.len(ts), 3)
+                        test.assert_eq(nsytoken.slice(src, ts[0].span), "b")
+                        test.assert_eq(nsytoken.slice(src, ts[2].span), "1")
+                        seen = seen + 1
+                    NsySegLit(sp)      =>
+                        test.fail("expected a hole")
+                match segs[3]
+                    NsySegHole(sp, ts) =>
+                        test.assert_eq(nsytoken.slice(src, sp), "d")
+                        test.assert_eq(list.len(ts), 1)
+                        seen = seen + 1
+                    NsySegLit(sp)      =>
+                        test.fail("expected a hole")
+            _                    =>
+                pass
+    test.assert_eq(seen, 2)
+
+@test
+fn test_a_hole_may_hold_strings_and_braces() [io]
+    let text = "\"\${f(\"a}b\", '}')}\" \"\${ {1} }\" \"\${ g('\\n', '\\'') }\"\n"
+    test.assert_eq(code_names(text), "STRING STRING STRING NEWLINE EOF")
+    test.assert_eq(list.len(nsytoken.faults(toks_of(text))), 0)
+
+@test
+fn test_a_backslash_in_a_hole_is_a_fault_and_the_string_goes_on() [io]
+    let text = "\"a\${b\\c}d\" e\n"
+    test.assert_eq(all_names(text), "STRING FAULT IDENT NEWLINE EOF")
+    test.assert(has_fault(text, NsyFtBackslashInHole))
+
+@test
+fn test_an_unterminated_hole_is_one_fault() [io]
+    test.assert(has_fault("\"a\${b\n", NsyFtUnterminatedHole))
+    test.assert(has_fault("x = \"a\${\n", NsyFtUnterminatedHole))
+    test.case("and the string is unterminated with it")
+    test.assert(has_fault("\"a\${b\n", NsyFtUnterminatedStr))
+    test.case("a nested string left open ends the hole at its line")
+    test.assert(has_fault("\"\${f(\"a)}\"\n", NsyFtUnterminatedHole))
+
+@test
+fn test_every_escape_fault_is_named() [io]
+    test.assert(has_fault("\"\\q\"\n", NsyFtUnknownEscape))
+    test.assert(has_fault("\"\\x4\"\n", NsyFtUnknownEscape))
+    test.assert(has_fault("\"\\u41\"\n", NsyFtIncompleteUnicode))
+    test.assert(has_fault("\"\\u{41\"\n", NsyFtIncompleteUnicode))
+    test.assert(has_fault("\"\\u{zz}\"\n", NsyFtBadUnicodeDigits))
+    test.assert(has_fault("\"\\u{}\"\n", NsyFtBadUnicodeDigits))
+    test.assert(has_fault("\"\\u{1234567}\"\n", NsyFtBadUnicodeDigits))
+    test.assert(has_fault("\"\\u{110000}\"\n", NsyFtUnicodeOutOfRange))
+    test.assert(has_fault("\"\\u{D800}\"\n", NsyFtUnicodeSurrogate))
+    test.case("and the good ones are not faults")
+    test.assert_eq(list.len(nsytoken.faults(toks_of("\"\\n\\t\\r\\0\\a\\b\\e\\f\\v\\\"\\'\\\\\\$\\x41\\u{1F600}\"\n"))),
+        0)
+
+@test
+fn test_an_escape_fault_spans_the_escape() [io]
+    let src = nsytoken.source("\"ab\\qcd\"\n")
+    let f = nsytoken.faults(nsylex.lex(src))
+    test.assert_eq(list.len(f), 1)
+    test.assert_eq(nsytoken.slice(src, f[0].span), "\\q")
+    let src2 = nsytoken.source("\"\\u{110000}\"\n")
+    test.assert_eq(nsytoken.slice(src2, nsytoken.faults(nsylex.lex(src2))[0].span), "\\u{110000}")
+
+@test
+fn test_a_string_open_at_a_newline_or_the_end_is_one_fault() [io]
+    let src = nsytoken.source("a = \"open\nb\n")
+    let f = nsytoken.faults(nsylex.lex(src))
+    test.assert_eq(list.len(f), 1)
+    test.assert_eq(nsytoken.slice(src, f[0].span), "\"open")
+    test.assert_eq(all_names("a = \"open\nb\n"), "IDENT ASSIGN FAULT NEWLINE IDENT NEWLINE EOF")
+    test.assert(has_fault("\"open", NsyFtUnterminatedStr))
+    test.assert(has_fault("\"open\r\nb\n", NsyFtUnterminatedStr))
+
+@test
+fn test_a_dollar_that_starts_no_hole_is_text() [io]
+    test.assert_eq(code_names("\"a$ b$1 c$\"\n"), "STRING NEWLINE EOF")
+    test.assert_eq(list.len(nsytoken.faults(toks_of("\"a$ b$1 c$\"\n"))), 0)
+
+@test
+fn test_a_triple_quoted_string_is_raw() [io]
+    let text = "x = \"\"\"a\\q\n  b\"\"\"\n"
+    let src = nsytoken.source(text)
+    test.assert_eq(list.len(nsytoken.faults(toks_of(text))), 0)
+    for t in toks_of(text)
+        match t.kind
+            NsyTkStr(form, segs) =>
+                test.assert(form == NsyStrTriple)
+                test.assert_eq(nsytoken.slice(src, t.span), "\"\"\"a\\q\n  b\"\"\"")
+            _                    =>
+                pass
+
+@test
+fn test_a_triple_quoted_string_interpolates_but_does_not_escape() [io]
+    let text = "\"\"\"a\${b}\n\$c \${d(\"x\")}\"\"\"\n"
+    test.assert_eq(code_names(text), "STRING NEWLINE EOF")
+    match toks_of(text)[0].kind
+        NsyTkStr(form, segs) =>
+            test.assert_eq(list.len(segs), 4)
+        _                    =>
+            test.fail("not a string")
+    test.case("a backslash in a hole is still a fault")
+    test.assert(has_fault("\"\"\"\${a\\b}\"\"\"\n", NsyFtBackslashInHole))
+    test.case("a quote inside a hole of a triple does not end it")
+    test.assert_eq(code_names("\"\"\"\${f(\"\")}\"\"\"\n"), "STRING NEWLINE EOF")
+    test.assert_eq(code_names("\"\"\"\${f(\"x}\")}\"\"\"\n"), "STRING NEWLINE EOF")
+
+@test
+fn test_an_unterminated_triple_quoted_string_is_a_fault() [io]
+    let src = nsytoken.source("a = \"\"\"open\nstill\n")
+    let f = nsytoken.faults(nsylex.lex(src))
+    test.assert_eq(list.len(f), 1)
+    test.assert(f[0].kind == NsyTkFault(NsyFtUnterminatedStr))
+    test.assert_eq(f[0].span.stop, str.len(src.text))
+    test.assert(has_fault("\"\"\"a\${b\n", NsyFtUnterminatedStr))
+
+@test
+fn test_two_quotes_are_an_empty_string_not_a_triple() [io]
+    test.assert_eq(code_names("\"\" + \"x\"\n"), "STRING PLUS STRING NEWLINE EOF")
+    let (a, ta) = nsylex.feed(nsylex.new(), "a = \"\"")
+    test.assert_eq(list.len(ta), 2)
+    let (b, tb) = nsylex.feed(a, "\"x\"\"\"\n")
+    test.assert_eq(nsytoken.kind_name(tb[0].kind), "STRING")
+
+// ── characters ──────────────────────────────────────────────────────
+
+@test
+fn test_character_literals() [io]
+    test.assert_eq(code_names("'a' '\\n' '\\x41' '\\u{41}' '\\\\' '\\''\n"),
+        "INT INT INT INT INT INT NEWLINE EOF")
+    let src = nsytoken.source("'\\x41'\n")
+    match toks_of("'\\x41'\n")[0].kind
+        NsyTkStr(form, segs) =>
+            test.assert(form == NsyStrChar)
+            match segs[0]
+                NsySegLit(sp)      =>
+                    test.assert_eq(nsytoken.slice(src, sp), "\\x41")
+                NsySegHole(sp, ts) =>
+                    test.fail("a hole in a character")
+        _                    =>
+            test.fail("not a character")
+    match toks_of("'a'\n")[0].kind
+        NsyTkStr(form, segs) =>
+            match segs[0]
+                NsySegLit(sp)      =>
+                    test.assert_eq(sp.start, 1)
+                    test.assert_eq(sp.stop, 2)
+                NsySegHole(sp, ts) =>
+                    test.fail("a hole in a character")
+        _                    =>
+            test.fail("not a character")
+
+@test
+fn test_character_literal_faults() [io]
+    test.assert(has_fault("'ab'\n", NsyFtUnterminatedChar))
+    test.assert(has_fault("''\n", NsyFtUnterminatedChar))
+    test.assert(has_fault("'a\n", NsyFtUnterminatedChar))
+    test.assert(has_fault("'\\xZZ'\n", NsyFtUnterminatedChar))
+    test.assert(has_fault("'\\q'\n", NsyFtUnknownEscape))
+    test.assert(has_fault("'\\u'\n", NsyFtIncompleteUnicode))
+    test.assert(has_fault("'\\u{110000}'\n", NsyFtUnicodeOutOfRange))
+    test.assert(has_fault("'\\u{E9}'\n", NsyFtUnicodeNotAscii))
+    test.assert(has_fault("'\\u{zz}'\n", NsyFtBadUnicodeDigits))
+    test.case("a fault leaves the rest of the line to be lexed")
+    test.assert_eq(all_names("'ab' c\n"), "FAULT IDENT FAULT IDENT NEWLINE EOF")
+
+@test
+fn test_a_character_at_a_chunk_end_waits() [io]
+    let (a, ta) = nsylex.feed(nsylex.new(), "x = '")
+    test.assert_eq(list.len(ta), 2)
+    let (b, tb) = nsylex.feed(a, "a'\n")
+    test.assert_eq(nsytoken.kind_name(tb[0].kind), "INT")
+
+// ── comments and blank lines ────────────────────────────────────────
+
+@test
+fn test_the_three_comment_spellings_have_their_own_kinds() [io]
+    let src = nsytoken.source("// one\n# two\n/* three */ x\n")
+    var kinds: [NsyTrivia] = []
+    for t in nsylex.lex(src)
+        match t.kind
+            NsyTkTrivia(tr) =>
+                list.push(kinds, tr)
+            _               =>
+                pass
+    test.assert(kinds[0] == NsyTrLineComment)
+    test.assert(kinds[1] == NsyTrHashComment)
+    test.assert(kinds[2] == NsyTrBlockComment)
+
+@test
+fn test_trivia_come_after_the_newline_they_follow() [io]
+    test.assert_eq(spelled("a\n// c\nb\n"), "IDENT:a NEWLINE COMMENT:// c IDENT:b NEWLINE EOF")
+    test.assert_eq(spelled("a\n    // c\nb\n"), "IDENT:a NEWLINE COMMENT:// c IDENT:b NEWLINE EOF")
+    test.assert_eq(spelled("a // t\nb\n"), "IDENT:a COMMENT:// t NEWLINE IDENT:b NEWLINE EOF")
+    test.assert_eq(spelled("a /* t */ b\n"), "IDENT:a COMMENT:/* t */ IDENT:b NEWLINE EOF")
+    test.assert_eq(spelled("a # t\n"), "IDENT:a COMMENT:# t NEWLINE EOF")
+
+@test
+fn test_a_run_of_blank_lines_is_one_token() [io]
+    let src = nsytoken.source("a\n\n\n   \nb\n")
+    let toks = nsylex.lex(src)
+    var blanks = 0
+    for t in toks
+        match t.kind
+            NsyTkTrivia(tr) =>
+                if tr == NsyTrBlankLines
+                    blanks = blanks + 1
+                    test.assert_eq(nsytoken.slice(src, t.span), "\n\n   \n")
+            _               =>
+                pass
+    test.assert_eq(blanks, 1)
+    test.case("a comment between two runs splits them")
+    test.assert_eq(all_names("a\n\n// c\n\nb\n"),
+        "IDENT NEWLINE BLANK_LINES COMMENT BLANK_LINES IDENT NEWLINE EOF")
+
+@test
+fn test_a_comment_line_is_not_a_blank_line() [io]
+    test.assert_eq(all_names("a\n/* c */\nb\n"), "IDENT NEWLINE COMMENT IDENT NEWLINE EOF")
+    test.assert_eq(all_names("a\n\n/* c */\n\nb\n"),
+        "IDENT NEWLINE BLANK_LINES COMMENT BLANK_LINES IDENT NEWLINE EOF")
+
+@test
+fn test_a_block_comment_may_span_lines_and_precede_code() [io]
+    test.assert_eq(code_names("a\n    /* c\n       d */ b\n"), "IDENT NEWLINE INDENT IDENT NEWLINE DEDENT EOF")
+    test.assert_eq(code_names("a /* c\n d */ b\n"), "IDENT IDENT NEWLINE EOF")
+    test.assert_eq(code_names("a\n/* c */ /* d */ b\n"), "IDENT NEWLINE IDENT NEWLINE EOF")
+
+@test
+fn test_an_unterminated_block_comment_is_a_fault_to_the_end() [io]
+    let src = nsytoken.source("a /* open\nb\n")
+    let f = nsytoken.faults(nsylex.lex(src))
+    test.assert_eq(list.len(f), 1)
+    test.assert(f[0].kind == NsyTkFault(NsyFtUnterminatedComment))
+    test.assert_eq(nsytoken.slice(src, f[0].span), "/* open\nb\n")
+    test.assert(has_fault("a\n/* open\n", NsyFtUnterminatedComment))
+
+@test
+fn test_a_comment_with_no_newline_at_the_end_of_the_file() [io]
+    test.assert_eq(all_names("a // c"), "IDENT COMMENT NEWLINE EOF")
+    test.assert_eq(all_names("a # c"), "IDENT COMMENT NEWLINE EOF")
+    test.assert_eq(all_names("a\n// c"), "IDENT NEWLINE COMMENT EOF")
+    test.assert_eq(all_names("a\n    // c"), "IDENT NEWLINE COMMENT EOF")
+
+@test
+fn test_a_comment_at_a_chunk_end_waits() [io]
+    let (a, ta) = nsylex.feed(nsylex.new(), "a // c")
+    test.assert_eq(list.len(ta), 1)
+    let (b, tb) = nsylex.feed(a, "ont\n")
+    test.assert_eq(nsytoken.kind_name(tb[0].kind), "COMMENT")
+    let (c, tc) = nsylex.feed(nsylex.new(), "a # c")
+    test.assert_eq(list.len(tc), 1)
+    let (d, td) = nsylex.feed(nsylex.new(), "a\n// c")
+    test.assert_eq(list.len(td), 1)
+    let (e, te) = nsylex.feed(nsylex.new(), "a\n/* c")
+    test.assert(nsylex.in_comment(e))
+
+// ── layout ──────────────────────────────────────────────────────────
+
+@test
+fn test_a_tab_in_the_indentation_is_a_fault() [io]
+    test.assert_eq(all_names("fn f()\n\tx\n"), "FN IDENT LPAREN RPAREN NEWLINE FAULT IDENT NEWLINE EOF")
+    test.assert(has_fault("a\n\n\t\nb\n", NsyFtTabInIndent))
+
+@test
+fn test_an_inconsistent_dedent_is_a_fault_and_the_stream_stays_balanced() [io]
+    let text = "a\n    b\n        c\n      d\n      e\nf\n"
+    test.assert(has_fault(text, NsyFtInconsistentIndent))
+    var indents = 0
+    var dedents = 0
+    for t in toks_of(text)
+        if t.kind == NsyTkIndent
+            indents = indents + 1
+        if t.kind == NsyTkDedent
+            dedents = dedents + 1
+    test.assert_eq(indents, dedents)
+    test.assert_eq(list.len(nsytoken.faults(toks_of(text))), 1)
+    test.assert(has_fault("a\n    b\n  c\n", NsyFtInconsistentIndent))
+    test.assert(has_fault("\n\n    a\n  b\n", NsyFtInconsistentIndent))
+
+@test
+fn test_a_trailing_operator_continues_onto_a_deeper_line() [io]
+    test.assert_eq(code_names("a +\n    b\n"), "IDENT PLUS IDENT NEWLINE EOF")
+    test.assert_eq(code_names("a +\nb\n"), "IDENT PLUS NEWLINE IDENT NEWLINE EOF")
+    test.assert_eq(code_names("if a and\n    b\n    c\n"),
+        "IF IDENT AND IDENT NEWLINE INDENT IDENT NEWLINE DEDENT EOF")
+
+@test
+fn test_leading_operators_that_can_start_a_statement() [io]
+    test.assert_eq(code_names("fn f() -> Int\n    -n\n"),
+        "FN IDENT LPAREN RPAREN ARROW IDENT NEWLINE INDENT MINUS IDENT NEWLINE DEDENT EOF")
+    test.assert_eq(code_names("a\n    - b\n"), "IDENT MINUS IDENT NEWLINE EOF")
+    test.assert_eq(code_names("a\n    .b()\n"), "IDENT DOT IDENT LPAREN RPAREN NEWLINE EOF")
+    test.assert_eq(code_names("a\n    | b\n"), "IDENT PIPE_CHAR IDENT NEWLINE EOF")
+    test.assert_eq(code_names("a\n    == b\n"), "IDENT EQ_EQ IDENT NEWLINE EOF")
+    test.assert_eq(code_names("a\n    or b\n"), "IDENT OR IDENT NEWLINE EOF")
+    test.assert_eq(code_names("a\n    || b\n"), "IDENT OR IDENT NEWLINE EOF")
+    test.assert_eq(code_names("a\n    && b\n"), "IDENT AND IDENT NEWLINE EOF")
+    test.case("a leading operator that is not deeper starts a statement")
+    test.assert_eq(code_names("a\n- b\n"), "IDENT NEWLINE MINUS IDENT NEWLINE EOF")
+    test.case("and one that is not a continuation operator starts a line")
+    test.assert_eq(code_names("a\n    (b)\n"), "IDENT NEWLINE INDENT LPAREN IDENT RPAREN NEWLINE DEDENT EOF")
+    test.assert_eq(code_names("a\n    => b\n"), "IDENT NEWLINE INDENT FAT_ARROW IDENT NEWLINE DEDENT EOF")
+
+@test
+fn test_an_indented_comment_does_not_open_a_block() [io]
+    test.assert_eq(code_names("a\n  // c\n    b\n"), "IDENT NEWLINE INDENT IDENT NEWLINE DEDENT EOF")
+    test.assert_eq(code_names("a\n    # c\nb\n"), "IDENT NEWLINE INDENT NEWLINE DEDENT IDENT NEWLINE EOF")
+
+@test
+fn test_a_closing_bracket_closes_the_block_opened_inside_it() [io]
+    test.assert_eq(code_names("f(x =>\n    y\n    z)\n"),
+        "IDENT LPAREN IDENT FAT_ARROW NEWLINE INDENT IDENT NEWLINE IDENT NEWLINE DEDENT RPAREN NEWLINE EOF")
+    test.assert_eq(code_names("f(match k\n    1 => 10\n    _ => 20)\n"),
+        "IDENT LPAREN MATCH IDENT NEWLINE INDENT INT FAT_ARROW INT NEWLINE UNDERSCORE FAT_ARROW INT NEWLINE DEDENT RPAREN NEWLINE EOF")
+    test.assert_eq(code_names("f(g(match k\n    1 => 10\n    _ => 20))\n"),
+        "IDENT LPAREN IDENT LPAREN MATCH IDENT NEWLINE INDENT INT FAT_ARROW INT NEWLINE UNDERSCORE FAT_ARROW INT NEWLINE DEDENT RPAREN RPAREN NEWLINE EOF")
+
+@test
+fn test_a_closer_that_closes_nothing_is_a_fault() [io]
+    test.assert_eq(all_names("a)\n"), "IDENT FAULT NEWLINE EOF")
+    test.assert(has_fault("(a]\n", NsyFtUnbalancedBracket))
+    test.assert(has_fault("{a)}\n", NsyFtUnbalancedBracket))
+    test.assert_eq(code_names("(a]\n"), "LPAREN IDENT FAULT NEWLINE EOF")
+
+@test
+fn test_then_and_else_decide_whether_a_line_opens_a_block() [io]
+    test.assert_eq(code_names("v = if c then 1 else 2\nz\n"),
+        "IDENT ASSIGN IF IDENT THEN INT ELSE INT NEWLINE IDENT NEWLINE EOF")
+    test.case("a line that opened no block lets a deeper `-` continue it")
+    test.assert_eq(code_names("v = if c then 1 else 2\n    - z\n"),
+        "IDENT ASSIGN IF IDENT THEN INT ELSE INT MINUS IDENT NEWLINE EOF")
+    test.assert_eq(code_names("if a\n    b\nelse\n    c\n"),
+        "IF IDENT NEWLINE INDENT IDENT NEWLINE DEDENT ELSE NEWLINE INDENT IDENT NEWLINE DEDENT EOF")
+    test.assert_eq(code_names("if a\n    b\nelse\n    - c\n"),
+        "IF IDENT NEWLINE INDENT IDENT NEWLINE DEDENT ELSE NEWLINE INDENT MINUS IDENT NEWLINE DEDENT EOF")
+    test.assert_eq(code_names("f(if a then b else c,\n  d)\n"),
+        "IDENT LPAREN IF IDENT THEN IDENT ELSE IDENT COMMA IDENT RPAREN NEWLINE EOF")
+
+@test
+fn test_a_crlf_file_lexes_like_an_lf_file() [io]
+    test.assert_eq(code_names("a\r\n    b\r\n"), code_names("a\n    b\n"))
+    let src = nsytoken.source("a\r\nb\r\n")
+    let toks = nsylex.lex(src)
+    test.assert_eq(toks[1].span.start, 2)
+    test.assert_eq(all_names("a // c\r\n\r\n// d\r\nb\r\n"), all_names("a // c\n\n// d\nb\n"))
+    test.assert_eq(code_names("\"a\r\nb\"\r\n"), code_names("\"a\nb\"\n"))
+
+@test
+fn test_a_bare_carriage_return_at_a_chunk_end_waits() [io]
+    let (a, _) = nsylex.feed(nsylex.new(), "a\n\r")
+    test.assert_eq(nsylex.carry_len(a), 1)
+    let (b, _) = nsylex.feed(a, "\nb\n")
+    let (_, tail) = nsylex.finish(b)
+    test.assert(list.len(tail) > 0)
+    let (c, _) = nsylex.feed(nsylex.new(), "a\r")
+    test.assert_eq(nsylex.carry_len(c), 1)
+
+@test
+fn test_hole_bodies_are_not_laid_out() [io]
+    test.assert_eq(code_names("\"\"\"\${a\n  + b}\"\"\"\n"), "STRING NEWLINE EOF")
+    match toks_of("\"\"\"\${a\n  + b}\"\"\"\n")[0].kind
+        NsyTkStr(form, segs) =>
+            match segs[0]
+                NsySegHole(sp, ts) =>
+                    test.assert_eq(list.len(ts), 3)
+                NsySegLit(sp)      =>
+                    test.fail("expected a hole")
+        _                    =>
+            test.fail("not a string")
+
+// ── the lexer fed in pieces ─────────────────────────────────────────
+
+@test
+fn test_every_cut_of_a_file_gives_the_same_stream() [io]
+    test.assert_eq(cut_everywhere("fn main() [io]\n    let x = 0x1F + 2.5e3\n    println(\"a\${x}b\")\n"), 0)
+    test.assert_eq(cut_everywhere("a\n\n// c\n    /* d\n e */ f\n  g # h\n"), 0)
+    test.assert_eq(cut_everywhere("x = \"\"\"a\n  \${b}\n\"\"\"\ny = 'a' + '\\n'\n"), 0)
+    test.assert_eq(cut_everywhere("f(x =>\n    y\n    z)\nm = a >>> b >>>= c\n"), 0)
+    test.assert_eq(cut_everywhere("a +\n    b\nwrapping\n    c\nfn f() -> readonly [Int]\n    - 1\n"), 0)
+    test.assert_eq(cut_everywhere("a\r\n  b\r\n\r\n"), 0)
+    test.assert_eq(cut_everywhere("p(\"a \${\"x\" |> t(\"y\", '}')} b\")\n"), 0)
+    test.assert_eq(cut_everywhere("x = \"\"\"a \${f(\"q\")}\n \${'}'}\"\"\"\n"), 0)
+    test.assert_eq(cut_everywhere("a /* open\nb\n"), 0)
+    test.assert_eq(cut_everywhere("a = \"open\nb = 1\n"), 0)
+
+@test
+fn test_spans_stay_absolute_across_feeds() [io]
+    let (a, ta) = nsylex.feed(nsylex.new(), "ab cd\nef")
+    let (b, tb) = nsylex.feed(a, " gh\n")
+    test.assert_eq(a.at, 6)
+    for t in tb
+        if t.kind == NsyTkIdent
+            test.assert(t.span.start >= 6)
+    test.assert_eq(b.at, 12)
+
+@test
+fn test_a_lexer_is_not_changed_by_a_feed() [io]
+    let lx = nsylex.new()
+    let (a, _) = nsylex.feed(lx, "f(a,\n")
+    test.assert_eq(nsylex.bracket_depth(lx), 0)
+    test.assert_eq(nsylex.bracket_depth(a), 1)
+    let (b, _) = nsylex.feed(a, "b)\n")
+    test.assert_eq(nsylex.bracket_depth(a), 1)
+    test.assert_eq(nsylex.bracket_depth(b), 0)
+
+@test
+fn test_a_finished_lexer_takes_nothing_more() [io]
+    let (a, ta) = nsylex.feed(nsylex.new(), "x\n")
+    let (b, tb) = nsylex.finish(a)
+    test.assert(tb[list.len(tb) - 1].kind == NsyTkEof)
+    let (c, tc) = nsylex.feed(b, "y\n")
+    test.assert_eq(list.len(tc), 0)
+    let (d, td) = nsylex.finish(c)
+    test.assert_eq(list.len(td), 0)
+    test.assert(not nsylex.needs_more(d))
+    test.assert(d.closed)
+
+@test
+fn test_finish_closes_an_open_construct_with_a_fault() [io]
+    let (a, _) = nsylex.feed(nsylex.new(), "x = \"half")
+    let (_, tail) = nsylex.finish(a)
+    test.assert(tail[0].kind == NsyTkFault(NsyFtUnterminatedStr))
+    let (b, _) = nsylex.feed(nsylex.new(), "x /* half")
+    let (_, tail2) = nsylex.finish(b)
+    test.assert(tail2[0].kind == NsyTkFault(NsyFtUnterminatedComment))
+
+@test
+fn test_needs_more_names_every_open_state() [io]
+    let (a, _) = nsylex.feed(nsylex.new(), "a +\n")
+    test.assert(nsylex.needs_more(a))
+    let (b, _) = nsylex.feed(nsylex.new(), "if x\n    y\n")
+    test.assert(nsylex.needs_more(b))
+    test.assert_eq(nsylex.indent_depth(b), 1)
+    let (c, _) = nsylex.feed(nsylex.new(), "x = \"\"\"half\n")
+    test.assert(nsylex.needs_more(c))
+    test.assert(nsylex.in_string(c))
+    let (d, _) = nsylex.feed(nsylex.new(), "x = 1 // c\n")
+    test.assert(not nsylex.needs_more(d))
+    let (e, _) = nsylex.feed(nsylex.new(), "x = \"a\" # \"\n")
+    test.assert(not nsylex.in_string(e))
+    let (f, _) = nsylex.feed(nsylex.new(), "x = 'a' + \"b\\\"c\"\n")
+    test.assert(not nsylex.needs_more(f))
+    let (g, _) = nsylex.feed(nsylex.new(), "x = '\"'\n")
+    test.assert(not nsylex.in_string(g))
+    let (h, _) = nsylex.feed(nsylex.new(), "/* a */ x = \"\"\"t\"\"\" // \"\n")
+    test.assert(not nsylex.needs_more(h))
+
+@test
+fn test_a_seeded_lexer_starts_at_a_column() [io]
+    let lx = nsylex.seeded(10, 4)
+    test.assert_eq(nsylex.indent_depth(lx), 1)
+    let (_, toks) = nsylex.feed(lx, "a\n")
+    test.assert_eq(toks[0].span.start, 10)
+
+// ── re-lexing ───────────────────────────────────────────────────────
+
+@test
+fn test_relex_starts_at_the_line_that_holds_the_edit() [io]
+    let toks = toks_of("let a = 1\nlet b = 2\nlet c = 3\n")
+    test.assert(nsylex.relex_from(toks, 3) == Some(0))
+    test.assert(nsylex.relex_from(toks, 12) == Some(10))
+    test.assert(nsylex.relex_from(toks, 25) == Some(20))
+
+@test
+fn test_relex_backs_up_over_a_token_that_spans_lines() [io]
+    let toks = toks_of("a\nx = \"\"\"p\nq\nr\"\"\"\nb\n")
+    // an edit on the last line of the triple-quoted string
+    test.assert(nsylex.relex_from(toks, 14) == Some(2))
+
+@test
+fn test_relex_inside_an_open_comment_starts_from_the_top() [io]
+    let toks = toks_of("a\nb /* open\nc\n")
+    test.assert(nsylex.relex_from(toks, 9) == None)
+
+@test
+fn test_splice_replaces_the_region_and_moves_the_rest() [io]
+    let old_text = "let a = 1\nlet b = 2\nlet c = 3\n"
+    let old = toks_of(old_text)
+    // change line 1 to `let aa = 1` and re-lex only that line
+    let (lx, fresh0) = nsylex.feed(nsylex.seeded(0, 0), "let aa = 1\n")
+    let fresh = list.concat(fresh0, [])
+    let patched = nsylex.splice(old, 0, fresh, 1)
+    let whole = toks_of("let aa = 1\nlet b = 2\nlet c = 3\n")
+    test.assert_eq(canon(nsytoken.without_trivia(patched)), canon(nsytoken.without_trivia(whole)))
+    test.case("a fresh run that ends in the EOF replaces the tail")
+    let tail = toks_of("let x = 9\n")
+    let cut = nsylex.splice(old, 10, tail, 0)
+    test.assert(cut[list.len(cut) - 1].kind == NsyTkEof)
+    test.assert(cut[0].span.start == 0)
+
+// ── what the first suites left ──────────────────────────────────────
+
+// A lexer holding `carry` and nothing else, as a caller building the
+// state by hand would have it.
+fn holding(carry: Str) -> NsyLexer
+    NsyLexer { at: 0, carry: carry, indent: [0], brackets: [], bracket_indent: [],
+               match_wait: [], pending: [], counting: false, column: 0,
+               line_opens_block: false, line_has_then: false, after_dot: false,
+               after_fat_arrow: false, closed: false, last_binop: false,
+               cont_pending: false, cont_ends_match: false, held: [],
+               blank_from: 0 - 1, blank_to: 0 - 1 }
+
+@test
+fn test_lowercase_hex_digits() [io]
+    test.assert_eq(int_value("0xab\n"), 171)
+    test.assert_eq(int_value("0xCd\n"), 205)
+
+@test
+fn test_a_nested_string_in_a_hole_may_hold_an_escaped_quote() [io]
+    let text = "\"\${f(\"a\\\"b\")}\"\n"
+    test.assert_eq(code_names(text), "STRING NEWLINE EOF")
+    test.assert_eq(list.len(nsytoken.faults(toks_of(text))), 0)
+
+@test
+fn test_a_nested_string_cut_by_a_newline_leaves_the_hole_open() [io]
+    test.assert(has_fault("x = \"\${f(\"a\nb\n", NsyFtUnterminatedHole))
+    test.case("a triple-quoted string reads the quote as text and goes on")
+    test.assert(has_fault("\"\"\"\${f(\"a\n b\")}\"\"\"\n", NsyFtUnterminatedStr))
+    test.assert(has_fault("\"\"\"\${f(\"a\n b\n", NsyFtUnterminatedStr))
+
+@test
+fn test_a_closing_bracket_forgets_the_matches_it_ends() [io]
+    test.assert_eq(code_names("f(match k)\ng\n"), "IDENT LPAREN MATCH IDENT RPAREN NEWLINE IDENT NEWLINE EOF")
+    test.assert_eq(code_names("f(match a, g(match b))\nh\n"),
+        "IDENT LPAREN MATCH IDENT COMMA IDENT LPAREN MATCH IDENT RPAREN RPAREN NEWLINE IDENT NEWLINE EOF")
+
+@test
+fn test_a_match_subject_that_ends_on_an_operator_is_not_continued_by_a_flat_line() [io]
+    test.assert_eq(code_names("f(match a +\nb)\n"),
+        "IDENT LPAREN MATCH IDENT PLUS NEWLINE IDENT RPAREN NEWLINE EOF")
+
+@test
+fn test_the_end_of_the_file_closes_every_open_block() [io]
+    test.assert_eq(code_names("if a\n    if b\n        c"),
+        "IF IDENT NEWLINE INDENT IF IDENT NEWLINE INDENT IDENT NEWLINE DEDENT DEDENT EOF")
+
+@test
+fn test_a_hole_that_opens_a_block_at_its_end_is_not_laid_out() [io]
+    test.assert_eq(code_names("\"\"\"\${f(x =>\n  y\n  )}\"\"\"\n"), "STRING NEWLINE EOF")
+    test.assert_eq(list.len(nsytoken.faults(toks_of("\"\"\"\${f(x =>\n  y)}\"\"\"\n"))), 0)
+
+@test
+fn test_in_string_reads_the_held_text_forward() [io]
+    test.assert(not nsylex.in_string(holding("")))
+    test.assert(not nsylex.in_string(holding("x // \"\n")))
+    test.assert(not nsylex.in_string(holding("x # \"\n")))
+    test.assert(nsylex.in_comment(holding("x /* \" ")))
+    test.assert(not nsylex.in_comment(holding("x /* c */ y")))
+    test.assert(nsylex.in_string(holding("x /* c */ \"\"\"open")))
+    test.assert(not nsylex.in_string(holding("x \"\"\"closed\"\"\" y")))
+    test.assert(nsylex.in_string(holding("x \"a\\\"b")))
+    test.assert(not nsylex.in_string(holding("x \"a\\\"b\" y")))
+    test.assert(not nsylex.in_string(holding("x \"a\nb")))
+    test.assert(nsylex.in_string(holding("x \"a\n")))
+    test.assert(not nsylex.in_string(holding("x '\"' y")))
+    test.assert(not nsylex.in_string(holding("x '\\'' y")))
+    test.assert(nsylex.in_string(holding("x ' \"open")))
+    test.assert(nsylex.needs_more(holding("x \"open")))
+    test.assert(not nsylex.needs_more(holding("x y")))
+
+@test
+fn test_a_hole_that_ends_on_a_new_line_inside_a_block_is_not_laid_out() [io]
+    test.assert_eq(code_names("\"\"\"\${f(x =>\n  y\n}\"\"\"\n"), "STRING NEWLINE EOF")

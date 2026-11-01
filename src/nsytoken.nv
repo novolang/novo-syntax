@@ -1,7 +1,5 @@
 // nsytoken.nv — what a token is, and what a position is.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // THREE DECISIONS LIVE IN THIS MODULE, and the rest of the package is
 // downstream of them.
 //
@@ -36,6 +34,419 @@
 
 use std.str
 use std.list
+
+// ── helpers ─────────────────────────────────────────────────────────
+
+fn is_hex(b: Int) -> Bool
+    b >= '0' and b <= '9' or b >= 'a' and b <= 'f' or b >= 'A' and b <= 'F'
+
+fn hex_val(b: Int) -> Int
+    if b >= '0' and b <= '9'
+        return b - '0'
+    if b >= 'a' and b <= 'f'
+        return b - 'a' + 10
+    b - 'A' + 10
+
+fn hex_char(d: Int) -> Int
+    if d < 10
+        return '0' + d
+    'A' + d - 10
+
+fn is_word_start(b: Int) -> Bool
+    b >= 'a' and b <= 'z' or b >= 'A' and b <= 'Z' or b == '_'
+
+fn clamp_offset(src: NsySource, offset: Int) -> Int
+    var at = offset
+    if at < 0
+        at = 0
+    let n = str.len(src.text)
+    if at > n
+        at = n
+    at
+
+// The index of the last line that starts at or before `at`.
+fn line_index(src: NsySource, at: Int) -> Int
+    var lo = 0
+    var hi = list.len(src.line_starts) - 1
+    while lo < hi
+        let mid = (lo + hi + 1) / 2
+        if src.line_starts[mid] <= at
+            lo = mid
+        else
+            hi = mid - 1
+    lo
+
+// The span of line `idx`, counting from 0, terminator excluded.
+fn line_bounds(src: NsySource, idx: Int) -> NsySpan
+    let start = src.line_starts[idx]
+    var stop = str.len(src.text)
+    if idx + 1 < list.len(src.line_starts)
+        stop = src.line_starts[idx + 1] - 1
+        if stop > start and str.byte_at_or(src.text, stop - 1, 0) == '\r'
+            stop = stop - 1
+    NsySpan { start: start, stop: stop }
+
+fn keyword_name(kw: NsyKeyword) -> Str
+    if kw == NsyKwUnderscore
+        return "UNDERSCORE"
+    str.upper(keyword_text(kw))
+
+fn punct_name(pu: NsyPunct) -> Str
+    match pu
+        NsyPuAmp       =>
+            "AMP"
+        NsyPuAmpEq     =>
+            "AMP_EQ"
+        NsyPuArrow     =>
+            "ARROW"
+        NsyPuAssign    =>
+            "ASSIGN"
+        NsyPuAt        =>
+            "AT"
+        NsyPuBang      =>
+            "BANG"
+        NsyPuCaret     =>
+            "CARET"
+        NsyPuCaretEq   =>
+            "CARET_EQ"
+        NsyPuColon     =>
+            "COLON"
+        NsyPuComma     =>
+            "COMMA"
+        NsyPuDot       =>
+            "DOT"
+        NsyPuDotDot    =>
+            "DOT_DOT"
+        NsyPuDotDotDot =>
+            "DOT_DOT_DOT"
+        NsyPuDotDotEq  =>
+            "DOT_DOT_EQ"
+        NsyPuEqEq      =>
+            "EQ_EQ"
+        NsyPuFatArrow  =>
+            "FAT_ARROW"
+        NsyPuGeq       =>
+            "GEQ"
+        NsyPuGt        =>
+            "GT"
+        NsyPuLBrace    =>
+            "LBRACE"
+        NsyPuLBracket  =>
+            "LBRACKET"
+        NsyPuLeq       =>
+            "LEQ"
+        NsyPuLParen    =>
+            "LPAREN"
+        NsyPuLt        =>
+            "LT"
+        NsyPuMinus     =>
+            "MINUS"
+        NsyPuMinusEq   =>
+            "MINUS_EQ"
+        NsyPuNeq       =>
+            "NEQ"
+        NsyPuNullCoal  =>
+            "NULL_COAL"
+        NsyPuPercent   =>
+            "PERCENT"
+        NsyPuPercentEq =>
+            "PERCENT_EQ"
+        NsyPuPipe      =>
+            "PIPE"
+        NsyPuPipeChar  =>
+            "PIPE_CHAR"
+        NsyPuPipeEq    =>
+            "PIPE_EQ"
+        NsyPuPlus      =>
+            "PLUS"
+        NsyPuPlusEq    =>
+            "PLUS_EQ"
+        NsyPuPlusPlus  =>
+            "PLUS_PLUS"
+        NsyPuQuestion  =>
+            "QUESTION"
+        NsyPuRBrace    =>
+            "RBRACE"
+        NsyPuRBracket  =>
+            "RBRACKET"
+        NsyPuRParen    =>
+            "RPAREN"
+        NsyPuSafeDot   =>
+            "SAFE_DOT"
+        NsyPuSemi      =>
+            "SEMI"
+        NsyPuShl       =>
+            "SHL"
+        NsyPuShlEq     =>
+            "SHL_EQ"
+        NsyPuShr       =>
+            "SHR"
+        NsyPuShr3      =>
+            "SHR3"
+        NsyPuShr3Eq    =>
+            "SHR3_EQ"
+        NsyPuShrEq     =>
+            "SHR_EQ"
+        NsyPuSlash     =>
+            "SLASH"
+        NsyPuSlashEq   =>
+            "SLASH_EQ"
+        NsyPuStar      =>
+            "STAR"
+        NsyPuStarEq    =>
+            "STAR_EQ"
+        NsyPuTilde     =>
+            "TILDE"
+
+fn int_name(value: Int, radix: NsyRadix) -> Str
+    // The reference's native integers are 63 bits wide, so a literal
+    // outside that range is a different token there.
+    if value > 4611686018427387903 or value < 0 - 4611686018427387903 - 1
+        return "BIGINT"
+    if radix == NsyRadixHex
+        return "HEXINT"
+    "INT"
+
+fn str_name(form: NsyStrForm) -> Str
+    if form == NsyStrChar
+        return "INT"
+    "STRING"
+
+fn trivia_name(tr: NsyTrivia) -> Str
+    if tr == NsyTrBlankLines
+        return "BLANK_LINES"
+    "COMMENT"
+
+fn collect_faults(toks: [NsyToken], var out: [NsyToken])
+    for t in toks
+        match t.kind
+            NsyTkFault(fk)       =>
+                list.push(out, t)
+            NsyTkStr(form, segs) =>
+                collect_seg_faults(segs, var out)
+            _                    =>
+                pass
+
+fn collect_seg_faults(segs: [NsyStrSeg], var out: [NsyToken])
+    for seg in segs
+        match seg
+            NsySegHole(span, tokens) =>
+                collect_faults(tokens, var out)
+            NsySegLit(span)          =>
+                pass
+
+fn escape_fault(len: Int, fk: NsyFaultKind) -> NsyEscape
+    NsyEscape { len: len, value: 0, is_scalar: false, fault: Some(fk) }
+
+// The value of a one-letter escape, or -1 when the language defines
+// no such escape.
+fn simple_escape(e: Int) -> Int
+    if e == 'n'
+        return '\n'
+    if e == 't'
+        return '\t'
+    if e == 'r'
+        return '\r'
+    if e == '0'
+        return 0
+    if e == 'a'
+        return 7
+    if e == 'b'
+        return 8
+    if e == 'e'
+        return 27
+    if e == 'f'
+        return 12
+    if e == 'v'
+        return 11
+    if e == '"' or e == '\'' or e == '\\' or e == '$'
+        return e
+    0 - 1
+
+fn unicode_escape(text: Str, at: Int, limit: Int) -> NsyEscape
+    if at + 2 >= limit or str.byte_at_or(text, at + 2, 0) != '{'
+        return escape_fault(2, NsyFtIncompleteUnicode)
+    var j = at + 3
+    var closed = false
+    var scanning = true
+    while scanning and j < limit
+        let b = str.byte_at_or(text, j, 0)
+        if b == '}'
+            closed = true
+            scanning = false
+        else if b == '"' or b == '\'' or b == '\n' or b == '\r'
+            scanning = false
+        else
+            j = j + 1
+    if not closed
+        return escape_fault(2, NsyFtIncompleteUnicode)
+    let len = j + 1 - at
+    let digits = j - (at + 3)
+    var value = 0
+    var all_hex = true
+    var k = at + 3
+    while k < j
+        let b = str.byte_at_or(text, k, 0)
+        if is_hex(b)
+            value = value * 16 + hex_val(b)
+        else
+            all_hex = false
+        k = k + 1
+    if digits == 0 or digits > 6 or not all_hex
+        return escape_fault(len, NsyFtBadUnicodeDigits)
+    if value > 1114111
+        return escape_fault(len, NsyFtUnicodeOutOfRange)
+    if value >= 55296 and value <= 57343
+        return escape_fault(len, NsyFtUnicodeSurrogate)
+    NsyEscape { len: len, value: value, is_scalar: true, fault: None }
+
+fn append_utf8(buf: Int, cp: Int)
+    if cp < 128
+        str.builder_append_char(buf, cp)
+    else if cp < 2048
+        str.builder_append_char(buf, 192 + cp / 64)
+        str.builder_append_char(buf, 128 + cp % 64)
+    else if cp < 65536
+        str.builder_append_char(buf, 224 + cp / 4096)
+        str.builder_append_char(buf, 128 + cp / 64 % 64)
+        str.builder_append_char(buf, 128 + cp % 64)
+    else
+        str.builder_append_char(buf, 240 + cp / 262144)
+        str.builder_append_char(buf, 128 + cp / 4096 % 64)
+        str.builder_append_char(buf, 128 + cp / 64 % 64)
+        str.builder_append_char(buf, 128 + cp % 64)
+
+fn append_escape(buf: Int, esc: NsyEscape)
+    if esc.is_scalar
+        append_utf8(buf, esc.value)
+    else
+        str.builder_append_char(buf, esc.value)
+
+// One byte of a string literal's text, in the shortest spelling the
+// language defines.  `nxt` is the byte after it: a `$` needs its
+// escape only where an interpolation could start.
+fn append_escaped_byte(buf: Int, b: Int, nxt: Int)
+    if b == '\n'
+        str.builder_append(buf, "\\n")
+    else if b == '\t'
+        str.builder_append(buf, "\\t")
+    else if b == '\r'
+        str.builder_append(buf, "\\r")
+    else if b == 0
+        str.builder_append(buf, "\\0")
+    else if b == 7
+        str.builder_append(buf, "\\a")
+    else if b == 8
+        str.builder_append(buf, "\\b")
+    else if b == 27
+        str.builder_append(buf, "\\e")
+    else if b == 12
+        str.builder_append(buf, "\\f")
+    else if b == 11
+        str.builder_append(buf, "\\v")
+    else if b == '"'
+        str.builder_append(buf, "\\\"")
+    else if b == '\\'
+        str.builder_append(buf, "\\\\")
+    else if b == '$' and (nxt == '{' or is_word_start(nxt))
+        str.builder_append(buf, "\\$")
+    else if b < 32 or b == 127
+        str.builder_append(buf, "\\x")
+        str.builder_append_char(buf, hex_char(b / 16))
+        str.builder_append_char(buf, hex_char(b % 16))
+    else
+        str.builder_append_char(buf, b)
+
+// The bytes of a triple-quoted body with each CRLF read as a newline.
+fn raw_into(buf: Int, src: NsySource, sp: NsySpan)
+    var i = sp.start
+    while i < sp.stop
+        let b = str.byte_at_or(src.text, i, 0)
+        if b == '\r' and str.byte_at_or(src.text, i + 1, 0) == '\n'
+            str.builder_append_char(buf, '\n')
+            i = i + 2
+        else
+            str.builder_append_char(buf, b)
+            i = i + 1
+
+// Leading whitespace a triple-quoted body shares: the smallest run
+// among the lines after the first that hold something, and the last
+// line whatever it holds, so the closing delimiter anchors the rule.
+fn triple_width(text: Str) -> Int
+    var width = 0 - 1
+    var line = 0
+    var lead = 0
+    var in_lead = true
+    var content = false
+    let n = str.len(text)
+    var i = 0
+    while i < n
+        let c = str.byte_at_or(text, i, 0)
+        if c == '\n'
+            if line > 0 and content
+                if width < 0 or lead < width
+                    width = lead
+            line = line + 1
+            lead = 0
+            in_lead = true
+            content = false
+        else if c == ' ' or c == '\t'
+            if in_lead
+                lead = lead + 1
+        else
+            in_lead = false
+            content = true
+        i = i + 1
+    if line > 0
+        if width < 0 or lead < width
+            width = lead
+    if width < 0
+        return 0
+    width
+
+fn triple_dedent(text: Str) -> Str
+    let width = triple_width(text)
+    if width == 0
+        return text
+    let buf = str.builder_new()
+    var cut = 0
+    let n = str.len(text)
+    var i = 0
+    while i < n
+        let c = str.byte_at_or(text, i, 0)
+        if c == '\n'
+            str.builder_append_char(buf, c)
+            cut = width
+        else if cut > 0 and (c == ' ' or c == '\t')
+            cut = cut - 1
+        else
+            cut = 0
+            str.builder_append_char(buf, c)
+        i = i + 1
+    let out = str.builder_to_str(buf)
+    str.builder_drop(buf)
+    out
+
+fn str_value_of(src: NsySource, form: NsyStrForm, segs: [NsyStrSeg]) -> ?Str
+    let buf = str.builder_new()
+    var fault: ?NsyFaultKind = None
+    for seg in segs
+        match seg
+            NsySegHole(span, tokens) =>
+                str.builder_drop(buf)
+                return None
+            NsySegLit(span)          =>
+                if form == NsyStrTriple
+                    raw_into(buf, src, span)
+                else if fault == None
+                    fault = unescape_into(buf, src, span)
+    let text = str.builder_to_str(buf)
+    str.builder_drop(buf)
+    if fault != None
+        return None
+    if form == NsyStrTriple
+        return Some(triple_dedent(text))
+    Some(text)
 
 // ── source and position ─────────────────────────────────────────────
 
@@ -118,7 +529,14 @@ pub struct NsySource
 //     println("${str.len(nsytoken.source("pass\n").text)}")
 // ```
 pub fn source(text: Str) -> NsySource
-    todo("novo-syntax.nsytoken.source")
+    var starts: [Int] = [0]
+    let n = str.len(text)
+    var i = 0
+    while i < n
+        if str.byte_at_or(text, i, 0) == '\n'
+            list.push(starts, i + 1)
+        i = i + 1
+    NsySource { text: text, line_starts: starts }
 
 // The bytes a span covers, as a fresh `Str`.
 //
@@ -127,13 +545,15 @@ pub fn source(text: Str) -> NsySource
 // body of an interpolation hole.  Everything inside the package works
 // on spans and does not call this.
 pub fn slice(src: NsySource, sp: NsySpan) -> Str
-    todo("novo-syntax.nsytoken.slice")
+    str.slice(src.text, sp.start, sp.stop)
 
 // The line and column a byte offset falls on.  An offset past the end
 // answers the position one past the last byte, which is where a
 // completion request at end of file arrives.
 pub fn line_col(src: NsySource, offset: Int) -> NsyLineCol
-    todo("novo-syntax.nsytoken.line_col")
+    let at = clamp_offset(src, offset)
+    let idx = line_index(src, at)
+    NsyLineCol { line: idx + 1, col: at - src.line_starts[idx] }
 
 // The byte offset a line and column name, or `None` when the line does
 // not exist or the column is past that line's end.
@@ -143,27 +563,42 @@ pub fn line_col(src: NsySource, offset: Int) -> NsyLineCol
 // answered "that is not a place in this file" rather than handed a
 // plausible node somewhere else.
 pub fn offset_at(src: NsySource, lc: NsyLineCol) -> ?Int
-    todo("novo-syntax.nsytoken.offset_at")
+    let idx = lc.line - 1
+    if idx < 0 or idx >= list.len(src.line_starts) or lc.col < 0
+        return None
+    let sp = line_bounds(src, idx)
+    if lc.col > span_len(sp)
+        return None
+    Some(sp.start + lc.col)
 
 // The span of a whole line, its terminator excluded.
 pub fn line_span(src: NsySource, line: Int) -> ?NsySpan
-    todo("novo-syntax.nsytoken.line_span")
+    let idx = line - 1
+    if idx < 0 or idx >= list.len(src.line_starts)
+        return None
+    Some(line_bounds(src, idx))
 
 // How many bytes a span covers.
 pub fn span_len(sp: NsySpan) -> Int
-    todo("novo-syntax.nsytoken.span_len")
+    sp.stop - sp.start
 
 // Does the span contain the offset?  Half-open: `start <= off < stop`.
 // An empty span contains nothing, which is why `nsyquery` asks about
 // enclosure with its own rule for the zero-width case.
 pub fn span_holds(sp: NsySpan, offset: Int) -> Bool
-    todo("novo-syntax.nsytoken.span_holds")
+    sp.start <= offset and offset < sp.stop
 
 // The smallest span covering both.  The parser's node spans are built
 // with this: a node runs from the first byte of its first token to the
 // last byte of its last one.
 pub fn span_join(a: NsySpan, b: NsySpan) -> NsySpan
-    todo("novo-syntax.nsytoken.span_join")
+    var start = a.start
+    if b.start < start
+        start = b.start
+    var stop = a.stop
+    if b.stop > stop
+        stop = b.stop
+    NsySpan { start: start, stop: stop }
 
 // ── keywords ────────────────────────────────────────────────────────
 
@@ -183,6 +618,12 @@ pub fn span_join(a: NsySpan, b: NsySpan) -> NsySpan
 // that classifies a WORD (`ident_or_kw`), not by the character
 // classes, which is what keeps `_foo`, `a_b` and `1_000_000` from
 // being cut at their underscores.
+//
+// `NsyKwReadonly` and `NsyKwWrapping` are contextual, like `frame` but
+// recognised by the lexer: `readonly` only in front of a type, and
+// `wrapping` only as the whole of a line outside any bracket.
+// `keyword_of` answers `None` for both, since neither is reserved, and
+// `keyword_text` spells them.
 //
 // `NsyKwAnd` and `NsyKwOr` are produced by two spellings each — `and`
 // and `&&`, `or` and `||` — because the variant records token
@@ -226,6 +667,7 @@ pub enum NsyKeyword
     NsyKwPeripheral
     NsyKwPrompt
     NsyKwPub
+    NsyKwReadonly
     NsyKwRegister
     NsyKwReturn
     NsyKwSelf
@@ -244,6 +686,7 @@ pub enum NsyKeyword
     NsyKwVectorTable
     NsyKwWeak
     NsyKwWhile
+    NsyKwWrapping
 
 // The keyword a word spells, or `None` when the word is an ordinary
 // identifier.
@@ -257,14 +700,222 @@ pub enum NsyKeyword
 //         None    => println("not a keyword")
 // ```
 pub fn keyword_of(word: Str) -> ?NsyKeyword
-    todo("novo-syntax.nsytoken.keyword_of")
+    if word == "alias"
+        return Some(NsyKwAlias)
+    if word == "and"
+        return Some(NsyKwAnd)
+    if word == "as"
+        return Some(NsyKwAs)
+    if word == "asm"
+        return Some(NsyKwAsm)
+    if word == "async"
+        return Some(NsyKwAsync)
+    if word == "await"
+        return Some(NsyKwAwait)
+    if word == "break"
+        return Some(NsyKwBreak)
+    if word == "bsp"
+        return Some(NsyKwBsp)
+    if word == "const"
+        return Some(NsyKwConst)
+    if word == "continue"
+        return Some(NsyKwContinue)
+    if word == "dyn"
+        return Some(NsyKwDyn)
+    if word == "elif"
+        return Some(NsyKwElif)
+    if word == "else"
+        return Some(NsyKwElse)
+    if word == "enum"
+        return Some(NsyKwEnum)
+    if word == "error_kind"
+        return Some(NsyKwErrorKind)
+    if word == "false"
+        return Some(NsyKwFalse)
+    if word == "fn"
+        return Some(NsyKwFn)
+    if word == "for"
+        return Some(NsyKwFor)
+    if word == "if"
+        return Some(NsyKwIf)
+    if word == "impl"
+        return Some(NsyKwImpl)
+    if word == "in"
+        return Some(NsyKwIn)
+    if word == "let"
+        return Some(NsyKwLet)
+    if word == "loop"
+        return Some(NsyKwLoop)
+    if word == "match"
+        return Some(NsyKwMatch)
+    if word == "memory_map"
+        return Some(NsyKwMemoryMap)
+    if word == "mut"
+        return Some(NsyKwMut)
+    if word == "not"
+        return Some(NsyKwNot)
+    if word == "null"
+        return Some(NsyKwNull)
+    if word == "or"
+        return Some(NsyKwOr)
+    if word == "pass"
+        return Some(NsyKwPass)
+    if word == "peripheral"
+        return Some(NsyKwPeripheral)
+    if word == "prompt"
+        return Some(NsyKwPrompt)
+    if word == "pub"
+        return Some(NsyKwPub)
+    if word == "register"
+        return Some(NsyKwRegister)
+    if word == "return"
+        return Some(NsyKwReturn)
+    if word == "self"
+        return Some(NsyKwSelf)
+    if word == "state_machine"
+        return Some(NsyKwStateMachine)
+    if word == "static"
+        return Some(NsyKwStatic)
+    if word == "struct"
+        return Some(NsyKwStruct)
+    if word == "system"
+        return Some(NsyKwSystem)
+    if word == "then"
+        return Some(NsyKwThen)
+    if word == "trait"
+        return Some(NsyKwTrait)
+    if word == "true"
+        return Some(NsyKwTrue)
+    if word == "type"
+        return Some(NsyKwType)
+    if word == "_"
+        return Some(NsyKwUnderscore)
+    if word == "unsafe_discharge"
+        return Some(NsyKwUnsafeDischarge)
+    if word == "use"
+        return Some(NsyKwUse)
+    if word == "var"
+        return Some(NsyKwVar)
+    if word == "vector_table"
+        return Some(NsyKwVectorTable)
+    if word == "weak"
+        return Some(NsyKwWeak)
+    if word == "while"
+        return Some(NsyKwWhile)
+    None
 
 // The canonical spelling of a keyword — `NsyKwErrorKind` is
 // `"error_kind"`, and every other multi-word reserved name is spelled
 // the same way.  `NsyKwAnd` and `NsyKwOr` answer the WORD spelling,
 // because that is the one a canonical printer writes.
 pub fn keyword_text(kw: NsyKeyword) -> Str
-    todo("novo-syntax.nsytoken.keyword_text")
+    match kw
+        NsyKwAlias           =>
+            "alias"
+        NsyKwAnd             =>
+            "and"
+        NsyKwAs              =>
+            "as"
+        NsyKwAsm             =>
+            "asm"
+        NsyKwAsync           =>
+            "async"
+        NsyKwAwait           =>
+            "await"
+        NsyKwBreak           =>
+            "break"
+        NsyKwBsp             =>
+            "bsp"
+        NsyKwConst           =>
+            "const"
+        NsyKwContinue        =>
+            "continue"
+        NsyKwDyn             =>
+            "dyn"
+        NsyKwElif            =>
+            "elif"
+        NsyKwElse            =>
+            "else"
+        NsyKwEnum            =>
+            "enum"
+        NsyKwErrorKind       =>
+            "error_kind"
+        NsyKwFalse           =>
+            "false"
+        NsyKwFn              =>
+            "fn"
+        NsyKwFor             =>
+            "for"
+        NsyKwIf              =>
+            "if"
+        NsyKwImpl            =>
+            "impl"
+        NsyKwIn              =>
+            "in"
+        NsyKwLet             =>
+            "let"
+        NsyKwLoop            =>
+            "loop"
+        NsyKwMatch           =>
+            "match"
+        NsyKwMemoryMap       =>
+            "memory_map"
+        NsyKwMut             =>
+            "mut"
+        NsyKwNot             =>
+            "not"
+        NsyKwNull            =>
+            "null"
+        NsyKwOr              =>
+            "or"
+        NsyKwPass            =>
+            "pass"
+        NsyKwPeripheral      =>
+            "peripheral"
+        NsyKwPrompt          =>
+            "prompt"
+        NsyKwPub             =>
+            "pub"
+        NsyKwReadonly        =>
+            "readonly"
+        NsyKwRegister        =>
+            "register"
+        NsyKwReturn          =>
+            "return"
+        NsyKwSelf            =>
+            "self"
+        NsyKwStateMachine    =>
+            "state_machine"
+        NsyKwStatic          =>
+            "static"
+        NsyKwStruct          =>
+            "struct"
+        NsyKwSystem          =>
+            "system"
+        NsyKwThen            =>
+            "then"
+        NsyKwTrait           =>
+            "trait"
+        NsyKwTrue            =>
+            "true"
+        NsyKwType            =>
+            "type"
+        NsyKwUnderscore      =>
+            "_"
+        NsyKwUnsafeDischarge =>
+            "unsafe_discharge"
+        NsyKwUse             =>
+            "use"
+        NsyKwVar             =>
+            "var"
+        NsyKwVectorTable     =>
+            "vector_table"
+        NsyKwWeak            =>
+            "weak"
+        NsyKwWhile           =>
+            "while"
+        NsyKwWrapping        =>
+            "wrapping"
 
 // Can this keyword open an indented block on the line it appears on?
 //
@@ -274,7 +925,27 @@ pub fn keyword_text(kw: NsyKeyword) -> Str
 // `nsylex` applies the two facts that settle it: bracket depth zero,
 // and no `then` yet on the line.
 pub fn keyword_opens_block(kw: NsyKeyword) -> Bool
-    todo("novo-syntax.nsytoken.keyword_opens_block")
+    match kw
+        NsyKwFn              =>
+            true
+        NsyKwLoop            =>
+            true
+        NsyKwSystem          =>
+            true
+        NsyKwUnsafeDischarge =>
+            true
+        NsyKwIf              =>
+            true
+        NsyKwElif            =>
+            true
+        NsyKwFor             =>
+            true
+        NsyKwWhile           =>
+            true
+        NsyKwMatch           =>
+            true
+        _                    =>
+            false
 
 // ── punctuation ─────────────────────────────────────────────────────
 
@@ -341,7 +1012,111 @@ pub enum NsyPunct
 
 // The spelling of a punctuation token — `NsyPuShr3Eq` is `">>>="`.
 pub fn punct_text(pu: NsyPunct) -> Str
-    todo("novo-syntax.nsytoken.punct_text")
+    match pu
+        NsyPuAmp       =>
+            "&"
+        NsyPuAmpEq     =>
+            "&="
+        NsyPuArrow     =>
+            "->"
+        NsyPuAssign    =>
+            "="
+        NsyPuAt        =>
+            "@"
+        NsyPuBang      =>
+            "!"
+        NsyPuCaret     =>
+            "^"
+        NsyPuCaretEq   =>
+            "^="
+        NsyPuColon     =>
+            ":"
+        NsyPuComma     =>
+            ","
+        NsyPuDot       =>
+            "."
+        NsyPuDotDot    =>
+            ".."
+        NsyPuDotDotDot =>
+            "..."
+        NsyPuDotDotEq  =>
+            "..="
+        NsyPuEqEq      =>
+            "=="
+        NsyPuFatArrow  =>
+            "=>"
+        NsyPuGeq       =>
+            ">="
+        NsyPuGt        =>
+            ">"
+        NsyPuLBrace    =>
+            "{"
+        NsyPuLBracket  =>
+            "["
+        NsyPuLeq       =>
+            "<="
+        NsyPuLParen    =>
+            "("
+        NsyPuLt        =>
+            "<"
+        NsyPuMinus     =>
+            "-"
+        NsyPuMinusEq   =>
+            "-="
+        NsyPuNeq       =>
+            "!="
+        NsyPuNullCoal  =>
+            "??"
+        NsyPuPercent   =>
+            "%"
+        NsyPuPercentEq =>
+            "%="
+        NsyPuPipe      =>
+            "|>"
+        NsyPuPipeChar  =>
+            "|"
+        NsyPuPipeEq    =>
+            "|="
+        NsyPuPlus      =>
+            "+"
+        NsyPuPlusEq    =>
+            "+="
+        NsyPuPlusPlus  =>
+            "++"
+        NsyPuQuestion  =>
+            "?"
+        NsyPuRBrace    =>
+            "}"
+        NsyPuRBracket  =>
+            "]"
+        NsyPuRParen    =>
+            ")"
+        NsyPuSafeDot   =>
+            "?."
+        NsyPuSemi      =>
+            ";"
+        NsyPuShl       =>
+            "<<"
+        NsyPuShlEq     =>
+            "<<="
+        NsyPuShr       =>
+            ">>"
+        NsyPuShr3      =>
+            ">>>"
+        NsyPuShr3Eq    =>
+            ">>>="
+        NsyPuShrEq     =>
+            ">>="
+        NsyPuSlash     =>
+            "/"
+        NsyPuSlashEq   =>
+            "/="
+        NsyPuStar      =>
+            "*"
+        NsyPuStarEq    =>
+            "*="
+        NsyPuTilde     =>
+            "~"
 
 // Does this punctuation open a bracket, and if so which one closes it?
 //
@@ -349,20 +1124,105 @@ pub fn punct_text(pu: NsyPunct) -> Str
 // the pairing; `nsyquery` needs it to answer "what encloses this
 // offset" on a file that does not parse.
 pub fn punct_opens(pu: NsyPunct) -> ?NsyPunct
-    todo("novo-syntax.nsytoken.punct_opens")
+    match pu
+        NsyPuLParen   =>
+            Some(NsyPuRParen)
+        NsyPuLBracket =>
+            Some(NsyPuRBracket)
+        NsyPuLBrace   =>
+            Some(NsyPuRBrace)
+        _             =>
+            None
 
 // Is this punctuation a closing bracket?
 pub fn punct_closes(pu: NsyPunct) -> Bool
-    todo("novo-syntax.nsytoken.punct_closes")
+    pu == NsyPuRParen or pu == NsyPuRBracket or pu == NsyPuRBrace
 
 // Does a line that STARTS with this operator continue the line before
 // it?
 //
 // The set is strictly smaller than `NsyPunct` and the exclusions are
-// the reference's: `=>`, `=`, `!`, `?`, `:`, `@`, a bare `|`, and
-// every bracket are not continuations.  `->` and the `..` family are.
+// the reference's: `=>`, `=`, `!`, `?`, `:`, `@`, `,`, `;`, `~`, and
+// every bracket are not continuations.  A bare `|` is one, because it
+// is both the bitwise-or operator and the or-pattern separator.  `->` and the `..` family are.
 pub fn punct_continues_line(pu: NsyPunct) -> Bool
-    todo("novo-syntax.nsytoken.punct_continues_line")
+    match pu
+        NsyPuArrow     =>
+            true
+        NsyPuDotDot    =>
+            true
+        NsyPuDotDotEq  =>
+            true
+        NsyPuDotDotDot =>
+            true
+        NsyPuPlus      =>
+            true
+        NsyPuMinus     =>
+            true
+        NsyPuStar      =>
+            true
+        NsyPuSlash     =>
+            true
+        NsyPuPercent   =>
+            true
+        NsyPuEqEq      =>
+            true
+        NsyPuNeq       =>
+            true
+        NsyPuLeq       =>
+            true
+        NsyPuGeq       =>
+            true
+        NsyPuLt        =>
+            true
+        NsyPuGt        =>
+            true
+        NsyPuAmp       =>
+            true
+        NsyPuCaret     =>
+            true
+        NsyPuPipeChar  =>
+            true
+        NsyPuDot       =>
+            true
+        NsyPuPipe      =>
+            true
+        NsyPuNullCoal  =>
+            true
+        NsyPuSafeDot   =>
+            true
+        NsyPuPlusPlus  =>
+            true
+        NsyPuPlusEq    =>
+            true
+        NsyPuMinusEq   =>
+            true
+        NsyPuStarEq    =>
+            true
+        NsyPuSlashEq   =>
+            true
+        NsyPuPercentEq =>
+            true
+        NsyPuAmpEq     =>
+            true
+        NsyPuPipeEq    =>
+            true
+        NsyPuCaretEq   =>
+            true
+        NsyPuShl       =>
+            true
+        NsyPuShlEq     =>
+            true
+        NsyPuShr       =>
+            true
+        NsyPuShrEq     =>
+            true
+        NsyPuShr3      =>
+            true
+        NsyPuShr3Eq    =>
+            true
+        _              =>
+            false
 
 // ── trivia ──────────────────────────────────────────────────────────
 
@@ -396,7 +1256,7 @@ pub enum NsyTrivia
 // this function is the spelling half, and says only whether the
 // trivia could be one.
 pub fn trivia_can_document(tr: NsyTrivia) -> Bool
-    todo("novo-syntax.nsytoken.trivia_can_document")
+    tr != NsyTrBlankLines
 
 // ── literals ────────────────────────────────────────────────────────
 
@@ -441,14 +1301,15 @@ pub enum NsyStrSeg
     NsySegHole(span: NsySpan, tokens: [NsyToken])
 
 // The radix an integer literal was written in.  Carried because the
-// value does not imply it: `255`, `0xFF` and `0b11111111` are one
-// number and three spellings, and a register map transcribed from a
+// value does not imply it: `255`, `0xFF`, `0o377` and `0b11111111` are
+// one number and four spellings, and a register map transcribed from a
 // datasheet stops lining up when a printer renders them all as
 // decimal.
 pub enum NsyRadix
     NsyRadixDec
     NsyRadixHex
     NsyRadixBin
+    NsyRadixOct
 
 // ── lexical faults ──────────────────────────────────────────────────
 
@@ -488,8 +1349,11 @@ pub enum NsyFaultKind
     NsyFtUnterminatedHole
     // An integer literal above the language's 64-bit range.
     NsyFtIntOutOfRange
-    // A number with a digit the radix does not have, or an exponent
-    // with no digits.
+    // A number the language does not define.  The lexer reads a digit
+    // the radix does not have, or an exponent with no digits, as the
+    // number before it and the word after it, as the compiler's does,
+    // so it answers none of these itself; a parser that refuses such a
+    // pair names it with this kind.
     NsyFtMalformedNumber
     // A `)`, `]` or `}` closing nothing, or closing the wrong opener.
     NsyFtUnbalancedBracket
@@ -505,7 +1369,41 @@ pub enum NsyFaultKind
 // wording matches the compiler's own for the faults both can raise, so
 // a reader who has seen one has seen the other.
 pub fn fault_message(kind: NsyFaultKind) -> Str
-    todo("novo-syntax.nsytoken.fault_message")
+    match kind
+        NsyFtUnexpectedByte      =>
+            "unexpected character"
+        NsyFtUnterminatedStr     =>
+            "unterminated string literal"
+        NsyFtUnterminatedChar    =>
+            "malformed character literal — expected one character or escape then ', e.g. 'a', '\\n', '\\xFF'"
+        NsyFtUnterminatedComment =>
+            "unterminated block comment"
+        NsyFtUnknownEscape       =>
+            "unknown escape — valid escapes are \\\" \\\\ \\' \\$ \\0 \\n \\r \\t \\a \\b \\e \\f \\v \\xHH \\u{HEX}"
+        NsyFtIncompleteUnicode   =>
+            "\\u must be followed by { and hex digits, e.g. \\u{41}"
+        NsyFtBadUnicodeDigits    =>
+            "invalid \\u{...} escape — expected 1 to 6 hex digits, e.g. \\u{41} or \\u{1F600}"
+        NsyFtUnicodeOutOfRange   =>
+            "\\u{...} is above the maximum Unicode code point U+10FFFF"
+        NsyFtUnicodeSurrogate    =>
+            "\\u{...} is a UTF-16 surrogate half (U+D800..U+DFFF) and has no UTF-8 encoding"
+        NsyFtUnicodeNotAscii     =>
+            "\\u{...} does not fit a character literal — one byte only, so \\u{...} here is limited to U+0000..U+007F; use a string literal for U+0080 and above"
+        NsyFtBackslashInHole     =>
+            "a backslash has no meaning inside `\${...}` — an interpolation body is a Novo expression, not string text"
+        NsyFtUnterminatedHole    =>
+            "unterminated interpolation"
+        NsyFtIntOutOfRange       =>
+            "integer literal out of range — it does not fit in 64 bits (SPEC §13.5)"
+        NsyFtMalformedNumber     =>
+            "malformed number"
+        NsyFtUnbalancedBracket   =>
+            "unbalanced bracket"
+        NsyFtInconsistentIndent  =>
+            "inconsistent indentation"
+        NsyFtTabInIndent         =>
+            "a tab in the indentation — indent with spaces"
 
 // ── the token ───────────────────────────────────────────────────────
 
@@ -522,15 +1420,17 @@ pub fn fault_message(kind: NsyFaultKind) -> Str
 // contract made explicit, and every consumer branches on them by
 // identity. Their spans are EMPTY — `start == stop` at the byte the
 // synthesis happened at — which is how a consumer tells a synthesised
-// token from a written one without a flag.
+// token from a written one without a flag.  A NEWLINE sits on the
+// `\n` byte of its line ending, also in a `\r\n` ending.
 pub enum NsyTokKind
     NsyTkIdent
     NsyTkKeyword(kw: NsyKeyword)
     NsyTkPunct(pu: NsyPunct)
     // An integer literal that fits 64 bits, with the radix it was
-    // written in.  `raw_digits` is the span of the digits alone,
-    // separators and prefix excluded, so a printer can restore
-    // `0x00FF` and `1_000_000`.
+    // written in.  `digits` is the span of the digits alone, the prefix
+    // excluded and any separators inside it, so a printer can restore
+    // `0x00FF` and `1_000_000`.  A hexadecimal, octal or binary literal
+    // is a bit pattern, so `0xFFFFFFFFFFFFFFFF` is -1.
     NsyTkInt(value: Int, radix: NsyRadix, digits: NsySpan)
     // The bare 2^63 literal, legal only directly under a unary minus.
     // A variant rather than an `NsyTkInt` because the value does not
@@ -572,9 +1472,39 @@ pub struct NsyToken
 // These are the compiler's own token names, which is what lets
 // `orbit/novo-treesitter`'s corpus checks compare a run of this
 // package against `novo parse --tokens` without a translation table
-// in the middle.
+// in the middle.  Two things differ.  The heapless family heads
+// `Vec[`, `Deque[`, `String[` and `Map[` are one FAMILY_OPEN token in
+// the compiler and an identifier followed by `[` here, for the parser
+// to join by the two spans touching; and a character literal is INT
+// there, as it is here, though the token keeps its quotes in its span.
 pub fn kind_name(kind: NsyTokKind) -> Str
-    todo("novo-syntax.nsytoken.kind_name")
+    match kind
+        NsyTkIdent                     =>
+            "IDENT"
+        NsyTkKeyword(kw)               =>
+            keyword_name(kw)
+        NsyTkPunct(pu)                 =>
+            punct_name(pu)
+        NsyTkInt(value, radix, digits) =>
+            int_name(value, radix)
+        NsyTkIntMin                    =>
+            "INTMINLIT"
+        NsyTkFloat(value)              =>
+            "FLOAT"
+        NsyTkStr(form, segs)           =>
+            str_name(form)
+        NsyTkNewline                   =>
+            "NEWLINE"
+        NsyTkIndent                    =>
+            "INDENT"
+        NsyTkDedent                    =>
+            "DEDENT"
+        NsyTkTrivia(tr)                =>
+            trivia_name(tr)
+        NsyTkFault(fk)                 =>
+            "FAULT"
+        NsyTkEof                       =>
+            "EOF"
 
 // Is this trivia — a comment or a blank-line run?
 //
@@ -591,15 +1521,31 @@ pub fn kind_name(kind: NsyTokKind) -> Str
 //     println("${nsytoken.is_trivia(t)}")
 // ```
 pub fn is_trivia(tok: NsyToken) -> Bool
-    todo("novo-syntax.nsytoken.is_trivia")
+    match tok.kind
+        NsyTkTrivia(tr) =>
+            true
+        _               =>
+            false
 
 // Is this one of the three synthesised layout tokens?
 pub fn is_layout(tok: NsyToken) -> Bool
-    todo("novo-syntax.nsytoken.is_layout")
+    match tok.kind
+        NsyTkNewline =>
+            true
+        NsyTkIndent  =>
+            true
+        NsyTkDedent  =>
+            true
+        _            =>
+            false
 
 // Is this a fault token?
 pub fn is_fault(tok: NsyToken) -> Bool
-    todo("novo-syntax.nsytoken.is_fault")
+    match tok.kind
+        NsyTkFault(fk) =>
+            true
+        _              =>
+            false
 
 // The stream with trivia removed.
 //
@@ -608,12 +1554,20 @@ pub fn is_fault(tok: NsyToken) -> Bool
 // and `nsyprint` puts them back by span, which is the only place in
 // the package that has to know where they were.
 pub fn without_trivia(toks: [NsyToken]) -> [NsyToken]
-    todo("novo-syntax.nsytoken.without_trivia")
+    var out: [NsyToken] = []
+    for t in toks
+        if not is_trivia(t)
+            list.push(out, t)
+    out
 
 // Just the fault tokens, in source order.  A caller that wants
-// diagnostics without walking the stream itself.
+// diagnostics without walking the stream itself.  The faults inside an
+// interpolation hole are found too; they come at the position of the
+// string that holds them.
 pub fn faults(toks: [NsyToken]) -> [NsyToken]
-    todo("novo-syntax.nsytoken.faults")
+    var out: [NsyToken] = []
+    collect_faults(toks, var out)
+    out
 
 // The index of the last token that starts at or before `offset`, or
 // `None` on an empty stream.
@@ -621,9 +1575,61 @@ pub fn faults(toks: [NsyToken]) -> [NsyToken]
 // A binary search, so a language server asking about a keystroke does
 // not walk the file.
 pub fn index_at(toks: [NsyToken], offset: Int) -> ?Int
-    todo("novo-syntax.nsytoken.index_at")
+    let n = list.len(toks)
+    if n == 0
+        return None
+    var lo = 0
+    var hi = n - 1
+    while lo < hi
+        let mid = (lo + hi + 1) / 2
+        if toks[mid].span.start <= offset
+            lo = mid
+        else
+            hi = mid - 1
+    Some(lo)
 
 // ── decoding, on demand ─────────────────────────────────────────────
+
+// One escape sequence, decoded.
+//
+// `len` is the bytes the sequence covers, backslash included.  A
+// scalar escape (`\\u{...}`) is `value` as a code point, written as
+// UTF-8; any other is `value` as one byte.  A sequence the language
+// does not define still has a `len`, so a caller can step over it and
+// go on, and carries the fault that names it.
+pub struct NsyEscape
+    len: Int
+    value: Int
+    is_scalar: Bool
+    fault: ?NsyFaultKind
+
+// Decode the escape whose backslash is at `at`, looking no further
+// than `limit`.
+//
+// The one decoder the package has: the lexer checks a literal's
+// escapes with it, `unescape_into` applies them with it, and a
+// printer that wants to know how far an escape reaches asks it.
+//
+// ```novo
+// use nsytoken
+//
+// fn main() [io]
+//     let e = nsytoken.escape_at("\\x41", 0, 4)
+//     println("${e.value}")
+// ```
+pub fn escape_at(text: Str, at: Int, limit: Int) -> NsyEscape
+    if at + 1 >= limit
+        return escape_fault(1, NsyFtUnknownEscape)
+    let e = str.byte_at_or(text, at + 1, 0)
+    if e == 'x' and at + 4 <= limit and is_hex(str.byte_at_or(text, at + 2, 0)) and is_hex(str.byte_at_or(text, at + 3, 0))
+        let v = hex_val(str.byte_at_or(text, at + 2, 0)) * 16 + hex_val(str.byte_at_or(text, at + 3, 0))
+        return NsyEscape { len: 4, value: v, is_scalar: false, fault: None }
+    if e == 'u'
+        return unicode_escape(text, at, limit)
+    let v = simple_escape(e)
+    if v < 0
+        return escape_fault(2, NsyFtUnknownEscape)
+    NsyEscape { len: 2, value: v, is_scalar: false, fault: None }
 
 // Apply the escapes in a literal run and append the result to the
 // caller's `str.builder` handle.
@@ -636,15 +1642,39 @@ pub fn index_at(toks: [NsyToken], offset: Int) -> ?Int
 //
 // A run that came out of `nsylex` has already been checked, so the
 // answer is `None`; the fault arm is for a caller decoding a span it
-// built itself.
+// built itself.  A span that reaches past the end of the source is read
+// as far as the source goes.
 pub fn unescape_into(buf: Int, src: NsySource, sp: NsySpan) -> ?NsyFaultKind
-    todo("novo-syntax.nsytoken.unescape_into")
+    var i = sp.start
+    var stop = sp.stop
+    if stop > str.len(src.text)
+        stop = str.len(src.text)
+    while i < stop
+        let b = str.byte_at_or(src.text, i, 0)
+        if b == '\\'
+            let esc = escape_at(src.text, i, stop)
+            match esc.fault
+                Some(fk) =>
+                    return Some(fk)
+                None     =>
+                    append_escape(buf, esc)
+            i = i + esc.len
+        else
+            str.builder_append_char(buf, b)
+            i = i + 1
+    None
 
 // Append the escaped spelling of `text` to the caller's buffer, in the
 // form `nsyprint` writes: the shortest escape the language defines for
 // each byte, and `\xNN` for the rest.
 pub fn escape_into(buf: Int, text: Str) -> Unit
-    todo("novo-syntax.nsytoken.escape_into")
+    let n = str.len(text)
+    var i = 0
+    while i < n
+        let b = str.byte_at_or(text, i, 0)
+        let nxt = str.byte_at_or(text, i + 1, 0)
+        append_escaped_byte(buf, b, nxt)
+        i = i + 1
 
 // The VALUE of a string literal token, segments concatenated and
 // escapes applied.  The convenience over `unescape_into` for a caller
@@ -656,4 +1686,8 @@ pub fn escape_into(buf: Int, text: Str) -> Unit
 // and answering the literal parts with the holes silently dropped is
 // the mistake this signature exists to refuse.
 pub fn str_value(src: NsySource, tok: NsyToken) -> ?Str
-    todo("novo-syntax.nsytoken.str_value")
+    match tok.kind
+        NsyTkStr(form, segs) =>
+            str_value_of(src, form, segs)
+        _                    =>
+            None

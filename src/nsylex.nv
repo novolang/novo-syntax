@@ -1,7 +1,5 @@
 // nsylex.nv — the lexer, as a value.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // FEED AND DRAIN.  `feed` takes the next run of bytes and answers a
 // new lexer and the tokens that run completed; `finish` closes the
 // file — the final NEWLINE, every outstanding DEDENT, and the EOF.
@@ -34,6 +32,13 @@
 // IS.  Every one of them is a field on `NsyLexer` below, named for
 // what it does.
 //
+// A TOKEN THAT TOUCHES THE END OF A CHUNK IS NOT COMPLETE.  `a + b`
+// fed as one chunk answers `a` and `+`, and `b` waits in `carry`: the
+// next chunk may continue it (`b2`), and a `>` may become `>>`.  The
+// same holds for a string, a block comment and a line whose
+// continuation is decided by the line after it.  `finish` is what says
+// that no more input is coming.
+//
 // NO EFFECTS.  Nothing here reads a file, and there is deliberately no
 // effect-polymorphic `lex_from<S: Read[e]>` entry point: a span is a
 // byte range into source the caller holds, so a caller who streamed
@@ -42,8 +47,1194 @@
 // the caller hold the text — see the README, § Why no stream flows
 // through.
 
+use std.str
 use std.list
 use nsytoken
+
+// ── the machine ─────────────────────────────────────────────────────
+
+// The longest-match operator table: the text of each operator and the
+// token it lexes to, longest first.  Built once per run.
+struct OpTable
+    texts: [Str]
+    kinds: [NsyTokKind]
+
+// One operator found at a position; `len` is 0 when there is none.
+struct OpHit
+    kind: NsyTokKind
+    len: Int
+
+// A number found at a position.
+struct NumHit
+    kind: NsyTokKind
+    len: Int
+
+// What scanning a string literal found.  `open` means the scan ran
+// into the end of the text before it could decide.
+struct StrScan
+    var segs: [NsyStrSeg]
+    var faults: [NsyToken]
+    var next: Int
+    var open: Bool
+    var closed: Bool
+
+// What scanning the body of an interpolation found.  `faults` are the
+// offsets of the backslashes inside it.
+struct HoleScan
+    body_end: Int
+    next: Int
+    open: Bool
+    unterminated: Bool
+    faults: [Int]
+
+// What scanning a character literal found.
+struct CharScan
+    ok: Bool
+    next: Int
+    inner: NsySpan
+    fault: ?NsyFaultKind
+
+// The registers of a run.  `NsyLexer` is the snapshot of them that
+// outlives a call; this is the working copy, with the text being read
+// and the tokens being produced beside them.  `i` and `ls` index
+// `text`; every span it builds is `base` plus an index.
+struct Mc
+    text: Str
+    n: Int
+    base: Int
+    var i: Int
+    var ls: Int
+    final: Bool
+    hole: Bool
+    tbl: OpTable
+    var stopped: Bool
+    var out: [NsyToken]
+    var indent: [Int]
+    var brackets: [NsyPunct]
+    var bracket_indent: [Int]
+    var match_wait: [Int]
+    var pending: [NsyToken]
+    var held: [NsyToken]
+    var counting: Bool
+    var column: Int
+    var line_opens_block: Bool
+    var line_has_then: Bool
+    var after_dot: Bool
+    var after_fat_arrow: Bool
+    var last_binop: Bool
+    var cont_pending: Bool
+    var cont_ends_match: Bool
+    var blank_from: Int
+    var blank_to: Int
+
+fn is_digit(b: Int) -> Bool
+    b >= '0' and b <= '9'
+
+fn is_letter(b: Int) -> Bool
+    b >= 'a' and b <= 'z' or b >= 'A' and b <= 'Z' or b == '_'
+
+fn is_hex_digit(b: Int) -> Bool
+    is_digit(b) or b >= 'a' and b <= 'f' or b >= 'A' and b <= 'F'
+
+fn is_oct_digit(b: Int) -> Bool
+    b >= '0' and b <= '7'
+
+fn at_byte(text: Str, i: Int) -> Int
+    str.byte_at_or(text, i, 0)
+
+fn top_of(xs: [Int]) -> Int
+    xs[list.len(xs) - 1]
+
+fn hex_value(b: Int) -> Int
+    if is_digit(b)
+        return b - '0'
+    if b >= 'a' and b <= 'f'
+        return b - 'a' + 10
+    b - 'A' + 10
+
+fn ident_end(text: Str, start: Int) -> Int
+    var j = start
+    while is_letter(at_byte(text, j)) or is_digit(at_byte(text, j))
+        j = j + 1
+    j
+
+// The operators in longest-match order: four bytes, three, two, then
+// the two word spellings, then one.
+fn build_table() -> OpTable
+    let long = [NsyPuShr3Eq,
+                NsyPuDotDotDot, NsyPuDotDotEq, NsyPuShlEq, NsyPuShrEq, NsyPuShr3,
+                NsyPuPipe, NsyPuArrow, NsyPuFatArrow, NsyPuSafeDot, NsyPuNullCoal,
+                NsyPuDotDot, NsyPuEqEq, NsyPuNeq, NsyPuLeq, NsyPuGeq,
+                NsyPuPlusPlus, NsyPuPlusEq, NsyPuMinusEq, NsyPuStarEq, NsyPuSlashEq,
+                NsyPuPercentEq, NsyPuAmpEq, NsyPuPipeEq, NsyPuCaretEq, NsyPuShl, NsyPuShr]
+    let short = [NsyPuLt, NsyPuGt, NsyPuPlus, NsyPuMinus, NsyPuStar, NsyPuSlash,
+                 NsyPuPercent, NsyPuAssign, NsyPuBang, NsyPuQuestion, NsyPuDot,
+                 NsyPuColon, NsyPuAt, NsyPuPipeChar, NsyPuAmp, NsyPuCaret,
+                 NsyPuTilde, NsyPuLParen, NsyPuRParen, NsyPuLBracket,
+                 NsyPuRBracket, NsyPuLBrace, NsyPuRBrace, NsyPuSemi, NsyPuComma]
+    var texts: [Str] = []
+    var kinds: [NsyTokKind] = []
+    for p in long
+        list.push(texts, nsytoken.punct_text(p))
+        list.push(kinds, NsyTkPunct(p))
+    list.push(texts, "&&")
+    list.push(kinds, NsyTkKeyword(NsyKwAnd))
+    list.push(texts, "||")
+    list.push(kinds, NsyTkKeyword(NsyKwOr))
+    for p in short
+        list.push(texts, nsytoken.punct_text(p))
+        list.push(kinds, NsyTkPunct(p))
+    OpTable { texts: texts, kinds: kinds }
+
+fn text_at(text: Str, i: Int, t: Str) -> Bool
+    let l = str.len(t)
+    var k = 0
+    while k < l
+        if at_byte(text, i + k) != at_byte(t, k)
+            return false
+        k = k + 1
+    i + l <= str.len(text)
+
+fn op_at(m: Mc, i: Int) -> OpHit
+    var k = 0
+    let cnt = list.len(m.tbl.texts)
+    while k < cnt
+        let t = m.tbl.texts[k]
+        if text_at(m.text, i, t)
+            return OpHit { kind: m.tbl.kinds[k], len: str.len(t) }
+        k = k + 1
+    OpHit { kind: NsyTkEof, len: 0 }
+
+// Can a line that starts with this token continue the line before it?
+fn op_continues(kind: NsyTokKind) -> Bool
+    match kind
+        NsyTkPunct(pu) =>
+            nsytoken.punct_continues_line(pu)
+        _              =>
+            // `&&` and `||`, which lex as the words `and` and `or`.
+            true
+
+// The six leading operators that can also begin a statement, and so
+// keep the block-opener guard: after `fn negate(n) -> Int` a line `-n`
+// is the body, not a continuation.
+fn op_starts_statement(kind: NsyTokKind) -> Bool
+    match kind
+        NsyTkPunct(pu) =>
+            pu == NsyPuPlus or pu == NsyPuMinus or pu == NsyPuStar
+                or pu == NsyPuAmp or pu == NsyPuPipeChar or pu == NsyPuDot
+        _              =>
+            false
+
+// An operator that a following byte can lengthen.  A closing bracket
+// or a comma is complete the moment it is read.
+fn op_extends(b: Int) -> Bool
+    not (b == '(' or b == ')' or b == '[' or b == ']' or b == '{'
+         or b == '}' or b == ',' or b == ';' or b == '~' or b == '@' or b == ':')
+
+// A token that, last on its line, makes the NEWLINE after it
+// provisional: the line continues onto the next if that one is deeper.
+// `>` and `=>` are absent on purpose, since a generic close and the
+// header of a block lambda both end lines that open bodies.
+fn is_trailing_op(kind: NsyTokKind) -> Bool
+    match kind
+        NsyTkPunct(pu)   =>
+            pu == NsyPuPlus or pu == NsyPuMinus or pu == NsyPuStar
+                or pu == NsyPuSlash or pu == NsyPuPercent or pu == NsyPuEqEq
+                or pu == NsyPuNeq or pu == NsyPuLt or pu == NsyPuLeq
+                or pu == NsyPuGeq or pu == NsyPuPipe or pu == NsyPuNullCoal
+                or pu == NsyPuArrow or pu == NsyPuAssign
+        NsyTkKeyword(kw) =>
+            kw == NsyKwAnd or kw == NsyKwOr
+        _                =>
+            false
+
+// ── numbers ─────────────────────────────────────────────────────────
+
+// End of an `[eE] [+-]? digit+` exponent starting at `k`, or `k` when
+// there is no well-formed exponent there.
+fn exp_end(text: Str, k: Int) -> Int
+    let e = at_byte(text, k)
+    if e != 'e' and e != 'E'
+        return k
+    var j = k + 1
+    let sign = at_byte(text, j)
+    if sign == '+' or sign == '-'
+        j = j + 1
+    if not is_digit(at_byte(text, j))
+        return k
+    while is_digit(at_byte(text, j))
+        j = j + 1
+    j
+
+// Length of a float literal at `i`, or 0.  `i` is at a digit.  The pattern allows no `_`
+// separator, so `1_000.5` is an integer, a dot and an integer.
+fn float_len(text: Str, i: Int) -> Int
+    var j = i
+    while is_digit(at_byte(text, j))
+        j = j + 1
+    if at_byte(text, j) == '.' and is_digit(at_byte(text, j + 1))
+        var k = j + 1
+        while is_digit(at_byte(text, k))
+            k = k + 1
+        return exp_end(text, k) - i
+    let e = exp_end(text, j)
+    if e > j
+        return e - i
+    0
+
+fn radix_digit(b: Int, radix: Int) -> Bool
+    if radix == 16
+        return is_hex_digit(b)
+    if radix == 8
+        return is_oct_digit(b)
+    b == '0' or b == '1'
+
+// Length of a `0x`, `0o` or `0b` literal at `i`, or 0.  The prefix is
+// lowercase only, so `0X1F` is an integer and an identifier.
+fn radix_len(text: Str, i: Int, letter: Int, radix: Int) -> Int
+    if at_byte(text, i) != '0' or at_byte(text, i + 1) != letter
+        return 0
+    if not radix_digit(at_byte(text, i + 2), radix)
+        return 0
+    var j = i + 2
+    while radix_digit(at_byte(text, j), radix) or at_byte(text, j) == '_'
+        j = j + 1
+    j - i
+
+// Length of a decimal literal at `i`, which is at a digit.
+fn dec_len(text: Str, i: Int) -> Int
+    var j = i + 1
+    while is_digit(at_byte(text, j)) or at_byte(text, j) == '_'
+        j = j + 1
+    j - i
+
+// A decimal literal.  The bare 2^63 is its own token, legal only under
+// a unary minus; anything above it does not fit.
+fn scan_decimal(text: Str, i: Int, len: Int) -> NumHit
+    var acc = 0
+    var overflow = false
+    var j = i
+    let stop = i + len
+    while j < stop and not overflow
+        let b = at_byte(text, j)
+        if b != '_'
+            let d = b - '0'
+            if acc > 922337203685477580 or acc == 922337203685477580 and d > 7
+                overflow = true
+            else
+                acc = acc * 10 + d
+        j = j + 1
+    if overflow
+        let clean = str.replace(str.slice(text, i, stop), "_", "")
+        if clean == "9223372036854775808"
+            return NumHit { kind: NsyTkIntMin, len: len }
+        return NumHit { kind: NsyTkFault(NsyFtIntOutOfRange), len: len }
+    NumHit { kind: NsyTkInt(acc, NsyRadixDec, NsySpan { start: i, stop: stop }), len: len }
+
+// Bits the leading significant digit of a radix run occupies.  A digit
+// count alone cannot decide the 64-bit boundary once the radix is not
+// a divisor of 64: `0o1777777777777777777777` is twenty-two octal
+// digits and exactly 64 bits.
+fn digit_bits(d: Int) -> Int
+    if d >= 8
+        return 4
+    if d >= 4
+        return 3
+    if d >= 2
+        return 2
+    1
+
+// A hexadecimal, octal or binary literal.  These are bit patterns: up
+// to 64 significant bits, with bit 63 set meaning the negative
+// two's-complement value, so `0xFFFFFFFFFFFFFFFF` is -1.
+fn scan_radix(text: Str, i: Int, len: Int, radix: Int) -> NumHit
+    var shift = 1
+    var rdx = NsyRadixBin
+    if radix == 16
+        shift = 4
+        rdx = NsyRadixHex
+    if radix == 8
+        shift = 3
+        rdx = NsyRadixOct
+    var acc = 0
+    var digits = 0
+    var lead = 0
+    var j = i + 2
+    let stop = i + len
+    while j < stop
+        let b = at_byte(text, j)
+        if b != '_'
+            let d = hex_value(b)
+            // Leading zeros are not significant.
+            if digits > 0 or d != 0
+                if digits == 0
+                    lead = d
+                digits = digits + 1
+            acc = (acc << shift) | d
+        j = j + 1
+    if digits > 0 and (digits - 1) * shift + digit_bits(lead) > 64
+        return NumHit { kind: NsyTkFault(NsyFtIntOutOfRange), len: len }
+    NumHit { kind: NsyTkInt(acc, rdx, NsySpan { start: i + 2, stop: stop }), len: len }
+
+// The longest of float, hexadecimal, octal, binary and decimal at `i`,
+// ties going in that order.
+fn scan_number(text: Str, i: Int) -> NumHit
+    let flen = float_len(text, i)
+    let hlen = radix_len(text, i, 'x', 16)
+    let olen = radix_len(text, i, 'o', 8)
+    let blen = radix_len(text, i, 'b', 2)
+    let dlen = dec_len(text, i)
+    var best = flen
+    if hlen > best
+        best = hlen
+    if olen > best
+        best = olen
+    if blen > best
+        best = blen
+    if dlen > best
+        best = dlen
+    if best == flen and flen > 0
+        // The pattern admits only digits, a point and an exponent, all of
+        // which the reader takes.
+        return NumHit { kind: NsyTkFloat(str.to_float(str.slice(text, i, i + flen)) ?? 0.0), len: flen }
+    if best == hlen and hlen > 0
+        return scan_radix(text, i, hlen, 16)
+    if best == olen and olen > 0
+        return scan_radix(text, i, olen, 8)
+    if best == blen and blen > 0
+        return scan_radix(text, i, blen, 2)
+    scan_decimal(text, i, dlen)
+
+// Could more input change what the number at `i`, `len` bytes long,
+// ends as?  A text that stops inside `1.5e+`, `0x` or `1.` leaves that
+// open.
+fn number_open(text: Str, i: Int, len: Int) -> Bool
+    let n = str.len(text)
+    let e = i + len
+    if e >= n
+        return true
+    let b = at_byte(text, e)
+    if b == '.' or b == 'x' or b == 'o' or b == 'b'
+        return e + 1 >= n
+    if b == 'e' or b == 'E'
+        return e + 1 >= n or (at_byte(text, e + 1) == '+' or at_byte(text, e + 1) == '-') and e + 2 >= n
+    false
+
+// ── words ───────────────────────────────────────────────────────────
+
+// `readonly` is a keyword only in front of a type, where one or more
+// spaces and then `[` or a capital letter follow it.
+fn followed_by_type(text: Str, j: Int) -> Bool
+    var k = j
+    while at_byte(text, k) == ' '
+        k = k + 1
+    let b = at_byte(text, k)
+    k > j and (b == '[' or b >= 'A' and b <= 'Z')
+
+// Do the spaces after `j` reach the end of the text?
+fn spaces_reach_end(text: Str, j: Int) -> Bool
+    var k = j
+    while at_byte(text, k) == ' '
+        k = k + 1
+    k >= str.len(text)
+
+fn word_kind(w: Str, after_dot: Bool, type_follows: Bool) -> NsyTokKind
+    if w == "readonly" and type_follows and not after_dot
+        return NsyTkKeyword(NsyKwReadonly)
+    match nsytoken.keyword_of(w)
+        Some(kw) =>
+            if after_dot and kw != NsyKwUnderscore
+                NsyTkIdent
+            else
+                NsyTkKeyword(kw)
+        None     =>
+            NsyTkIdent
+
+// `wrapping` is a keyword only as the first word of a line outside any
+// bracket with nothing but blanks or a `//` comment after it.
+fn rest_of_line_blank(text: Str, j: Int) -> Bool
+    var k = j
+    while at_byte(text, k) == ' ' or at_byte(text, k) == '\t'
+        k = k + 1
+    let b = at_byte(text, k)
+    b == '\n' or b == '\r' or b == '/' and at_byte(text, k + 1) == '/'
+
+fn rest_reaches_end(text: Str, j: Int) -> Bool
+    var k = j
+    while at_byte(text, k) == ' ' or at_byte(text, k) == '\t'
+        k = k + 1
+    k >= str.len(text)
+
+// ── strings, characters and comments ────────────────────────────────
+
+fn tok(m: Mc, kind: NsyTokKind, s: Int, e: Int) -> NsyToken
+    NsyToken { kind: kind, span: NsySpan { start: m.base + s, stop: m.base + e } }
+
+fn push_pending(var m: Mc, kind: NsyTokKind, s: Int, e: Int)
+    list.push(m.pending, tok(m, kind, s, e))
+
+fn push_held(var m: Mc, kind: NsyTokKind, s: Int, e: Int)
+    list.push(m.held, tok(m, kind, s, e))
+
+// A character literal.  `i` indexes the opening quote.  The byte that
+// stands for itself, or the escape, sits between two quotes.
+fn scan_char(m: Mc, i: Int) -> CharScan
+    let text = m.text
+    let start = i + 1
+    let b = at_byte(text, start)
+    let bad = CharScan { ok: false, next: i + 1, inner: NsySpan { start: 0, stop: 0 },
+                         fault: Some(NsyFtUnterminatedChar) }
+    if b == '\\'
+        let esc = nsytoken.escape_at(text, start, m.n)
+        if at_byte(text, start + esc.len) != '\''
+            return bad
+        let inner = NsySpan { start: m.base + start, stop: m.base + start + esc.len }
+        match esc.fault
+            Some(fk) =>
+                return CharScan { ok: false, next: i + 1, inner: inner, fault: Some(fk) }
+            None     =>
+                pass
+        if esc.is_scalar and esc.value > 127
+            return CharScan { ok: false, next: i + 1, inner: inner, fault: Some(NsyFtUnicodeNotAscii) }
+        return CharScan { ok: true, next: start + esc.len + 1, inner: inner, fault: None }
+    if b != '\'' and b != '\n' and b != '\r' and at_byte(text, start + 1) == '\''
+        let inner = NsySpan { start: m.base + start, stop: m.base + start + 1 }
+        return CharScan { ok: true, next: start + 2, inner: inner, fault: None }
+    bad
+
+// Does a complete character literal start at `i`?  Inside an
+// interpolation body one hides a brace or a quote from the scan.
+fn char_lit_len(text: Str, i: Int) -> Int
+    let b1 = at_byte(text, i + 1)
+    if b1 == '\\' and at_byte(text, i + 3) == '\''
+        return 4
+    if b1 != '\\' and b1 != '\'' and b1 != '\n' and b1 != '\r' and at_byte(text, i + 2) == '\''
+        return 3
+    0
+
+// The end of a block comment: the index one past its `*/`, or -1.
+fn block_comment_end(text: Str, start: Int) -> Int
+    match str.index_from(text, "*/", start)
+        Some(k) =>
+            k + 2
+        None    =>
+            0 - 1
+
+fn line_end(text: Str, start: Int) -> Int
+    let n = str.len(text)
+    var j = start
+    while j < n and at_byte(text, j) != '\n' and at_byte(text, j) != '\r'
+        j = j + 1
+    j
+
+// A string nested in an interpolation body is skipped as a unit, so a
+// brace or a quote inside it does not end the body.  Answers the index
+// one past its closing quote, -1 when a newline comes first, and -2
+// when the text ends first.
+fn skip_nested_str(text: Str, q: Int) -> Int
+    let n = str.len(text)
+    var i = q + 1
+    while i < n
+        let b = at_byte(text, i)
+        if b == '"'
+            return i + 1
+        if b == '\n' or b == '\r'
+            return 0 - 1
+        if b == '\\'
+            i = i + 2
+        else
+            i = i + 1
+    0 - 2
+
+// Scan an interpolation body that starts at `start`, brace balanced.
+// `multi` lets it cross lines, which only a triple-quoted string does.
+fn scan_hole(text: Str, start: Int, multi: Bool) -> HoleScan
+    let n = str.len(text)
+    var i = start
+    var depth = 0
+    var slashes: [Int] = []
+    var open = false
+    var unterminated = false
+    var done = false
+    while not done
+        if i >= n
+            open = true
+            done = true
+        else
+            let b = at_byte(text, i)
+            if b == '}' and depth == 0
+                done = true
+            else if (b == '\n' or b == '\r') and not multi
+                unterminated = true
+                done = true
+            else if b == '}'
+                depth = depth - 1
+                i = i + 1
+            else if b == '{'
+                depth = depth + 1
+                i = i + 1
+            else if b == '"'
+                let e = skip_nested_str(text, i)
+                if e >= 0
+                    i = e
+                else if e == 0 - 2
+                    open = true
+                    done = true
+                else if multi
+                    i = i + 1
+                else
+                    unterminated = true
+                    done = true
+            else if b == '\'' and char_lit_len(text, i) > 0
+                i = i + char_lit_len(text, i)
+            else if b == '\\'
+                list.push(slashes, i)
+                i = i + 1
+            else
+                i = i + 1
+    var next = i
+    if not open and not unterminated
+        next = i + 1
+    HoleScan { body_end: i, next: next, open: open, unterminated: unterminated, faults: slashes }
+
+// The tokens of an interpolation body, in file coordinates.  The body
+// has no layout of its own, so the lexer starts inside a bracket and
+// the newline rules never fire.
+fn lex_hole(m: Mc, s: Int, e: Int) -> [NsyToken]
+    var sub = new_mc(str.slice(m.text, s, e), m.base + s, true, true, m.tbl)
+    list.push(sub.brackets, NsyPuLParen)
+    list.push(sub.bracket_indent, 1)
+    run(var sub)
+    sub.out
+
+fn push_lit(var sc: StrScan, m: Mc, s: Int, e: Int)
+    if e > s
+        list.push(sc.segs, NsySegLit(NsySpan { start: m.base + s, stop: m.base + e }))
+
+fn push_hole(var sc: StrScan, m: Mc, s: Int, e: Int)
+    let span = NsySpan { start: m.base + s, stop: m.base + e }
+    list.push(sc.segs, NsySegHole(span, lex_hole(m, s, e)))
+
+fn hole_faults(var sc: StrScan, m: Mc, hs: HoleScan)
+    for at in hs.faults
+        list.push(sc.faults, tok(m, NsyTkFault(NsyFtBackslashInHole), at, at + 1))
+
+// A plain string.  `q` indexes the opening quote.  It never crosses a
+// line: a newline before the closing quote leaves it unterminated, and
+// `next` is that newline.
+fn scan_plain(m: Mc, q: Int) -> StrScan
+    let text = m.text
+    let n = m.n
+    var sc = StrScan { segs: [], faults: [], next: q + 1, open: false, closed: false }
+    var i = q + 1
+    var run_from = i
+    var done = false
+    while not done
+        if i >= n
+            sc.open = true
+            done = true
+        else
+            let b = at_byte(text, i)
+            if b == '"'
+                push_lit(var sc, m, run_from, i)
+                sc.closed = true
+                i = i + 1
+                done = true
+            else if b == '\n' or b == '\r' and at_byte(text, i + 1) == '\n'
+                // The line is not decided until something follows it.
+                sc.open = i + 1 >= n or b == '\r' and i + 2 >= n
+                done = true
+            else if b == '\\'
+                let esc = nsytoken.escape_at(text, i, n)
+                match esc.fault
+                    Some(fk) =>
+                        list.push(sc.faults, tok(m, NsyTkFault(fk), i, i + esc.len))
+                    None     =>
+                        pass
+                i = i + esc.len
+            else if b == '$' and is_letter(at_byte(text, i + 1))
+                push_lit(var sc, m, run_from, i)
+                let e = ident_end(text, i + 1)
+                let span = NsySpan { start: m.base + i + 1, stop: m.base + e }
+                let ident = NsyToken { kind: NsyTkIdent, span: span }
+                list.push(sc.segs, NsySegHole(span, [ident]))
+                i = e
+                run_from = i
+            else if b == '$' and at_byte(text, i + 1) == '{'
+                push_lit(var sc, m, run_from, i)
+                let hs = scan_hole(text, i + 2, false)
+                if hs.open
+                    sc.open = true
+                    i = n
+                    done = true
+                else if hs.unterminated
+                    list.push(sc.faults, tok(m, NsyTkFault(NsyFtUnterminatedHole), i, hs.body_end))
+                    i = hs.next
+                    done = true
+                else
+                    push_hole(var sc, m, i + 2, hs.body_end)
+                    hole_faults(var sc, m, hs)
+                    i = hs.next
+                    run_from = i
+            else
+                i = i + 1
+    sc.next = i
+    sc
+
+// A triple-quoted string.  `q` indexes the first of its three quotes.
+// The body is raw: no escapes, no `$ident`, but `${...}` interpolates.
+fn scan_triple(m: Mc, q: Int) -> StrScan
+    let text = m.text
+    let n = m.n
+    var sc = StrScan { segs: [], faults: [], next: q + 3, open: false, closed: false }
+    var i = q + 3
+    var run_from = i
+    var done = false
+    while not done
+        if i >= n
+            sc.open = true
+            done = true
+        else if at_byte(text, i) == '"' and at_byte(text, i + 1) == '"' and at_byte(text, i + 2) == '"'
+            push_lit(var sc, m, run_from, i)
+            sc.closed = true
+            i = i + 3
+            done = true
+        else if at_byte(text, i) == '$' and at_byte(text, i + 1) == '{'
+            push_lit(var sc, m, run_from, i)
+            let hs = scan_hole(text, i + 2, true)
+            if hs.open
+                sc.open = true
+                i = n
+                done = true
+            else
+                push_hole(var sc, m, i + 2, hs.body_end)
+                hole_faults(var sc, m, hs)
+                i = hs.next
+                run_from = i
+        else
+            i = i + 1
+    sc.next = i
+    sc
+
+// ── the driver ──────────────────────────────────────────────────────
+
+fn new_mc(text: Str, base: Int, final: Bool, hole: Bool, tbl: OpTable) -> Mc
+    Mc { text: text, n: str.len(text), base: base, i: 0, ls: 0, final: final,
+         hole: hole, tbl: tbl, stopped: false, out: [], indent: [0],
+         brackets: [], bracket_indent: [], match_wait: [], pending: [],
+         held: [], counting: false, column: 0, line_opens_block: false,
+         line_has_then: false, after_dot: false, after_fat_arrow: false,
+         last_binop: false, cont_pending: false, cont_ends_match: false,
+         blank_from: 0 - 1, blank_to: 0 - 1 }
+
+fn mc_of(lx: NsyLexer, text: Str, final: Bool) -> Mc
+    Mc { text: text, n: str.len(text), base: lx.at, i: 0, ls: 0, final: final,
+         hole: false, tbl: build_table(), stopped: false, out: [],
+         indent: list.clone(lx.indent), brackets: list.clone(lx.brackets),
+         bracket_indent: list.clone(lx.bracket_indent),
+         match_wait: list.clone(lx.match_wait), pending: list.clone(lx.pending),
+         held: list.clone(lx.held), counting: lx.counting, column: lx.column,
+         line_opens_block: lx.line_opens_block, line_has_then: lx.line_has_then,
+         after_dot: lx.after_dot, after_fat_arrow: lx.after_fat_arrow,
+         last_binop: lx.last_binop, cont_pending: lx.cont_pending,
+         cont_ends_match: lx.cont_ends_match, blank_from: lx.blank_from,
+         blank_to: lx.blank_to }
+
+fn lexer_of(m: Mc, closed: Bool) -> NsyLexer
+    NsyLexer { at: m.base + m.i, carry: str.slice(m.text, m.i, m.n),
+               indent: m.indent, brackets: m.brackets,
+               bracket_indent: m.bracket_indent, match_wait: m.match_wait,
+               pending: m.pending, counting: m.counting, column: m.column,
+               line_opens_block: m.line_opens_block,
+               line_has_then: m.line_has_then, after_dot: m.after_dot,
+               after_fat_arrow: m.after_fat_arrow, closed: closed,
+               last_binop: m.last_binop, cont_pending: m.cont_pending,
+               cont_ends_match: m.cont_ends_match, held: m.held,
+               blank_from: m.blank_from, blank_to: m.blank_to }
+
+// Stop where the next chunk can pick up: when the text may continue
+// what is being read, a run that is not final waits.
+fn wait(var m: Mc) -> Bool
+    if m.final or m.hole
+        return false
+    m.stopped = true
+    true
+
+// While counting a line's indentation, waiting means starting the line
+// over once more text arrives.
+fn wait_line(var m: Mc) -> Bool
+    if wait(var m)
+        m.i = m.ls
+        m.column = 0
+        // What this line has held is read again when it is resumed.
+        var kept: [NsyToken] = []
+        for t in m.held
+            if t.span.start < m.base + m.ls
+                list.push(kept, t)
+        m.held = kept
+        return true
+    false
+
+fn wait_line_or(var m: Mc, queue: Bool) -> Bool
+    if queue
+        return wait(var m)
+    wait_line(var m)
+
+// Close the blank-line run, if one is open, into the held tokens.
+fn flush_blank(var m: Mc)
+    if m.blank_from >= 0
+        list.push(m.held, NsyToken { kind: NsyTkTrivia(NsyTrBlankLines),
+                                     span: NsySpan { start: m.blank_from, stop: m.blank_to } })
+        m.blank_from = 0 - 1
+        m.blank_to = 0 - 1
+
+// Queue what a fresh line resolved to.  The NEWLINE that ended the
+// previous line comes first when it stands, then the trivia seen
+// between the lines, then the layout tokens and the line's first token.
+fn resolve(var m: Mc, keep_newline: Bool, tail: [NsyToken])
+    flush_blank(var m)
+    var seq: [NsyToken] = []
+    if keep_newline and list.len(m.pending) > 0
+        list.push(seq, m.pending[0])
+    for t in m.held
+        list.push(seq, t)
+    for t in tail
+        list.push(seq, t)
+    m.pending = seq
+    m.held = []
+
+fn layout_at(m: Mc, kind: NsyTokKind, i: Int) -> NsyToken
+    tok(m, kind, i, i)
+
+// Pop indentation levels down to `depth`, as DEDENT tokens at `i`.
+fn dedents_to(var m: Mc, depth: Int, i: Int) -> [NsyToken]
+    var out: [NsyToken] = []
+    while list.len(m.indent) > depth
+        m.indent = list.take(m.indent, list.len(m.indent) - 1)
+        list.push(out, layout_at(m, NsyTkDedent, i))
+    out
+
+fn note_opener(var m: Mc, kind: NsyTokKind)
+    if list.len(m.brackets) > 0
+        return
+    match kind
+        NsyTkKeyword(kw) =>
+            if kw == NsyKwThen
+                m.line_has_then = true
+                m.line_opens_block = false
+            else if kw == NsyKwElse
+                if not m.line_has_then
+                    m.line_opens_block = true
+            else if nsytoken.keyword_opens_block(kw)
+                m.line_opens_block = true
+        NsyTkPunct(pu)   =>
+            if pu == NsyPuArrow
+                m.line_opens_block = true
+        _                =>
+            pass
+
+// The flags a token sets when it is handed out, not when it is queued:
+// the indentation counter reads them while the NEWLINE of the line it
+// is deciding is still in the queue.  A comment moves none of them.
+fn note_out(var m: Mc, kind: NsyTokKind)
+    match kind
+        NsyTkTrivia(tr) =>
+            pass
+        NsyTkNewline    =>
+            m.after_dot = false
+            m.line_opens_block = false
+            m.line_has_then = false
+        NsyTkIndent     =>
+            m.after_dot = false
+        NsyTkDedent     =>
+            m.after_dot = false
+        _               =>
+            m.after_fat_arrow = kind == NsyTkPunct(NsyPuFatArrow)
+            m.last_binop = is_trailing_op(kind)
+            m.after_dot = kind == NsyTkPunct(NsyPuDot) or kind == NsyTkPunct(NsyPuSafeDot)
+            if kind == NsyTkKeyword(NsyKwMatch) and list.len(m.brackets) > 0
+                list.push(m.match_wait, list.len(m.brackets))
+            note_opener(var m, kind)
+
+fn hand_out(var m: Mc)
+    let t = m.pending[0]
+    m.pending = list.drop(m.pending, 1)
+    note_out(var m, t.kind)
+    list.push(m.out, t)
+    if t.kind == NsyTkEof
+        m.stopped = true
+
+fn drop_deeper(stack: [Int], depth: Int) -> [Int]
+    var kept: [Int] = []
+    for d in stack
+        if d <= depth
+            list.push(kept, d)
+    kept
+
+// One step of the scan for a token or for trivia, mid-line.
+fn step_token(var m: Mc)
+    let i = m.i
+    let n = m.n
+    if i >= n
+        if m.hole or not m.final
+            m.stopped = true
+            return
+        push_pending(var m, NsyTkNewline, i, i)
+        let ds = dedents_to(var m, 1, i)
+        for d in ds
+            list.push(m.pending, d)
+        push_pending(var m, NsyTkEof, i, i)
+        return
+    let b = at_byte(m.text, i)
+    let b1 = at_byte(m.text, i + 1)
+    if b == ' '
+        m.i = i + 1
+    else if b == '/' and b1 == '/'
+        let e = line_end(m.text, i + 2)
+        if e >= n and wait(var m)
+            return
+        push_pending(var m, NsyTkTrivia(NsyTrLineComment), i, e)
+        m.i = e
+    else if b == '#'
+        let e = line_end(m.text, i + 1)
+        if e >= n and wait(var m)
+            return
+        push_pending(var m, NsyTkTrivia(NsyTrHashComment), i, e)
+        m.i = e
+    else if b == '/' and b1 == '*'
+        step_block_comment(var m, i, true)
+    else if b == '\r' and i + 1 >= n and wait(var m)
+        return
+    else if b == '\n' or b == '\r' and b1 == '\n'
+        step_newline(var m, i)
+    else if is_digit(b)
+        step_number(var m, i)
+    else if b == '"'
+        step_string(var m, i)
+    else if b == '\''
+        step_char(var m, i)
+    else if is_letter(b)
+        step_word(var m, i)
+    else
+        step_op(var m, i)
+
+fn push_fault(var m: Mc, fk: NsyFaultKind, s: Int, e: Int, queue: Bool)
+    if queue
+        push_pending(var m, NsyTkFault(fk), s, e)
+    else
+        flush_blank(var m)
+        push_held(var m, NsyTkFault(fk), s, e)
+
+// A block comment at `i`.  `queue` sends the trivia to the queue, as
+// it is in the middle of a line; a comment that opens a line is held
+// until the line is resolved.
+fn step_block_comment(var m: Mc, i: Int, queue: Bool)
+    let e = block_comment_end(m.text, i + 2)
+    if e < 0
+        if wait_line_or(var m, queue)
+            return
+        push_fault(var m, NsyFtUnterminatedComment, i, m.n, queue)
+        m.i = m.n
+        return
+    if queue
+        push_pending(var m, NsyTkTrivia(NsyTrBlockComment), i, e)
+    else
+        flush_blank(var m)
+        push_held(var m, NsyTkTrivia(NsyTrBlockComment), i, e)
+    m.i = e
+
+fn step_newline(var m: Mc, i: Int)
+    // The NEWLINE sits on the `\n` itself, also in a `\r\n` ending.
+    var nl = i
+    var width = 1
+    if at_byte(m.text, i) == '\r'
+        nl = i + 1
+        width = 2
+    m.i = i + width
+    let depth = list.len(m.brackets)
+    let in_lambda_body = list.len(m.bracket_indent) > 0 and list.len(m.indent) > top_of(m.bracket_indent)
+    let ends_subject = list.len(m.match_wait) > 0 and top_of(m.match_wait) == depth
+    let swallowed = depth > 0 and not m.after_fat_arrow and not in_lambda_body and not ends_subject
+    if swallowed
+        m.column = 0
+        return
+    // A line that ended in an operator may continue; the next line's
+    // depth decides, and a match subject's pop waits on the same answer.
+    if ends_subject and not m.last_binop
+        m.match_wait = list.take(m.match_wait, list.len(m.match_wait) - 1)
+    m.cont_pending = m.last_binop
+    m.cont_ends_match = m.last_binop and ends_subject
+    push_pending(var m, NsyTkNewline, nl, nl)
+    m.counting = true
+    m.column = 0
+    m.ls = m.i
+
+fn step_number(var m: Mc, i: Int)
+    let num = scan_number(m.text, i)
+    if not m.final and not m.hole and number_open(m.text, i, num.len)
+        m.stopped = true
+        return
+    push_pending(var m, num.kind, i, i + num.len)
+    m.i = i + num.len
+
+fn step_string(var m: Mc, i: Int)
+    // `""` may be the start of `"""`: undecided at the end of the text.
+    let triple = at_byte(m.text, i + 1) == '"' and at_byte(m.text, i + 2) == '"'
+    if at_byte(m.text, i + 1) == '"' and i + 2 >= m.n and wait(var m)
+        return
+    if triple
+        finish_string(var m, i, scan_triple(m, i), NsyStrTriple)
+    else
+        finish_string(var m, i, scan_plain(m, i), NsyStrPlain)
+
+fn finish_string(var m: Mc, i: Int, sc: StrScan, form: NsyStrForm)
+    if sc.open and wait(var m)
+        return
+    var next = sc.next
+    if sc.closed
+        push_pending(var m, NsyTkStr(form, sc.segs), i, next)
+    else
+        // A string that ran to the end of the text, or to a newline.
+        push_pending(var m, NsyTkFault(NsyFtUnterminatedStr), i, next)
+    for f in sc.faults
+        list.push(m.pending, f)
+    m.i = next
+
+fn step_char(var m: Mc, i: Int)
+    // A character literal is decided within a dozen bytes.
+    if i + 14 > m.n and str.index_from(m.text, "\n", i) == None and wait(var m)
+        return
+    let ch = scan_char(m, i)
+    match ch.fault
+        Some(fk) =>
+            push_pending(var m, NsyTkFault(fk), i, i + 1)
+            m.i = i + 1
+        None     =>
+            let seg = NsySegLit(ch.inner)
+            list.push(m.pending, NsyToken { kind: NsyTkStr(NsyStrChar, [seg]),
+                                            span: NsySpan { start: m.base + i, stop: m.base + ch.next } })
+            m.i = ch.next
+
+fn step_word(var m: Mc, i: Int)
+    let e = ident_end(m.text, i)
+    if e >= m.n and wait(var m)
+        return
+    let w = str.slice(m.text, i, e)
+    if w == "readonly" and spaces_reach_end(m.text, e) and wait(var m)
+        return
+    push_pending(var m, word_kind(w, m.after_dot, followed_by_type(m.text, e)), i, e)
+    m.i = e
+
+fn closes_innermost(m: Mc, pu: NsyPunct) -> Bool
+    let depth = list.len(m.brackets)
+    if depth == 0
+        return false
+    nsytoken.punct_opens(m.brackets[depth - 1]) == Some(pu)
+
+fn step_op(var m: Mc, i: Int)
+    let b = at_byte(m.text, i)
+    let hit = op_at(m, i)
+    if hit.len == 0
+        push_pending(var m, NsyTkFault(NsyFtUnexpectedByte), i, i + 1)
+        m.i = i + 1
+        return
+    if i + hit.len >= m.n and op_extends(b) and wait(var m)
+        return
+    var closes_block = false
+    var block_base = 0
+    match hit.kind
+        NsyTkPunct(pu) =>
+            if pu == NsyPuLParen or pu == NsyPuLBracket or pu == NsyPuLBrace
+                list.push(m.brackets, pu)
+                list.push(m.bracket_indent, list.len(m.indent))
+            else if nsytoken.punct_closes(pu)
+                if not closes_innermost(m, pu)
+                    push_pending(var m, NsyTkFault(NsyFtUnbalancedBracket), i, i + 1)
+                    m.i = i + 1
+                    return
+                block_base = top_of(m.bracket_indent)
+                m.bracket_indent = list.take(m.bracket_indent, list.len(m.bracket_indent) - 1)
+                m.brackets = list.take(m.brackets, list.len(m.brackets) - 1)
+                m.match_wait = drop_deeper(m.match_wait, list.len(m.brackets))
+                closes_block = list.len(m.indent) > block_base
+        _              =>
+            pass
+    // A closing bracket also closes any block opened inside it, so
+    // `f(x =>` and `body)` may put the bracket on the body's own last
+    // line: the block's NEWLINE and DEDENTs go out ahead of the bracket.
+    if closes_block
+        push_pending(var m, NsyTkNewline, i, i)
+        let ds = dedents_to(var m, block_base, i)
+        for d in ds
+            list.push(m.pending, d)
+    push_pending(var m, hit.kind, i, i + hit.len)
+    m.i = i + hit.len
+
+// The indentation counter: the leading blanks of a fresh line, then
+// the decision whether the line continues the one before it, opens a
+// block, or closes some.
+fn step_count(var m: Mc)
+    let i = m.i
+    let n = m.n
+    if i >= n
+        if m.hole
+            m.stopped = true
+            return
+        if wait_line(var m)
+            return
+        var tail = dedents_to(var m, 1, n)
+        list.push(tail, layout_at(m, NsyTkEof, n))
+        m.cont_pending = false
+        m.cont_ends_match = false
+        resolve(var m, true, tail)
+        m.counting = false
+        return
+    let cb = at_byte(m.text, i)
+    let b1 = at_byte(m.text, i + 1)
+    if cb == ' '
+        m.column = m.column + 1
+        m.i = i + 1
+    else if cb == '\t'
+        flush_blank(var m)
+        push_held(var m, NsyTkFault(NsyFtTabInIndent), i, i + 1)
+        m.i = i + 1
+    else if cb == '\r' and i + 1 >= n and wait_line(var m)
+        return
+    else if cb == '\n' or cb == '\r' and b1 == '\n'
+        step_blank_line(var m, i)
+    else if cb == '/' and b1 == '/'
+        step_line_comment(var m, i)
+    else if cb == '/' and b1 == '*'
+        step_block_comment(var m, i, false)
+        while at_byte(m.text, m.i) == ' ' and not m.stopped
+            m.i = m.i + 1
+    else
+        step_line_start(var m, i)
+
+// A line with nothing on it, or nothing after a comment.  A run of
+// empty lines is one trivia token.
+fn step_blank_line(var m: Mc, i: Int)
+    var e = i + 1
+    if at_byte(m.text, i) == '\r'
+        e = i + 2
+    if m.i - m.ls == m.column
+        if m.blank_from < 0
+            m.blank_from = m.base + m.ls
+        m.blank_to = m.base + e
+    m.i = e
+    m.ls = e
+    m.column = 0
+
+// A comment that is the whole of its line: invisible to the layout,
+// held until the next line resolves.
+fn step_line_comment(var m: Mc, i: Int)
+    let e = line_end(m.text, i + 2)
+    if e >= m.n and wait_line(var m)
+        return
+    flush_blank(var m)
+    push_held(var m, NsyTkTrivia(NsyTrLineComment), i, e)
+    var next = e
+    if at_byte(m.text, e) == '\r' and at_byte(m.text, e + 1) == '\n'
+        next = e + 2
+    else if e < m.n
+        next = e + 1
+    m.i = next
+    m.ls = next
+    m.column = 0
+
+// The first token of a line decides what the line is.
+fn step_line_start(var m: Mc, i: Int)
+    let cb = at_byte(m.text, i)
+    let hit = op_at(m, i)
+    let cont_hit = hit.len > 0 and op_continues(hit.kind)
+    var lead = NsyTkEof
+    var lead_len = 0
+    var word = ""
+    if cont_hit
+        lead = hit.kind
+        lead_len = hit.len
+    else if is_letter(cb)
+        let e = ident_end(m.text, i)
+        word = str.slice(m.text, i, e)
+        lead_len = e - i
+    // The lead is not known until the text after it is.
+    let reach = i + lead_len
+    let short = lead_len > 0 and reach >= m.n or hit.len > 0 and op_extends(cb) and i + hit.len >= m.n
+    let tail_short = word == "wrapping" and rest_reaches_end(m.text, reach) or word == "readonly" and spaces_reach_end(m.text, reach)
+    if (short or tail_short) and wait_line(var m)
+        return
+    // The NEWLINE of the line above is still queued, so a dot that line
+    // ended on does not put this word in member position.
+    if word != ""
+        lead = word_kind(word, false, followed_by_type(m.text, reach))
+    let trailing = m.cont_pending
+    let ends_match = m.cont_ends_match
+    m.cont_pending = false
+    m.cont_ends_match = false
+    let exempt = not cont_hit or not op_starts_statement(hit.kind)
+    let deeper = m.column > top_of(m.indent)
+    let leading_op = lead_len > 0 and (cont_hit or word == "and" or word == "or")
+    let continues = deeper and (trailing or leading_op and (exempt or not m.line_opens_block))
+    if word == "wrapping" and not continues and list.len(m.brackets) == 0 and rest_of_line_blank(m.text, reach)
+        lead = NsyTkKeyword(NsyKwWrapping)
+    var tail: [NsyToken] = []
+    if continues
+        if lead_len > 0
+            list.push(tail, tok(m, lead, i, reach))
+            m.i = reach
+        resolve(var m, false, tail)
+        m.counting = false
+        return
+    // A subject that did not continue has ended.
+    if ends_match
+        m.match_wait = list.take(m.match_wait, list.len(m.match_wait) - 1)
+    layout_step(var m, i, var tail)
+    if lead_len > 0
+        list.push(tail, tok(m, lead, i, reach))
+        m.i = reach
+    resolve(var m, true, tail)
+    m.counting = false
+
+// Compare the line's column with the indentation stack and queue the
+// INDENT or DEDENTs that answer it.  A column no enclosing block used
+// is a fault; the line is then read as a sibling of the block it
+// dedented into, so the lines after it are not faulted in turn.
+fn layout_step(var m: Mc, i: Int, var tail: [NsyToken])
+    let col = m.column
+    let top = top_of(m.indent)
+    if col > top
+        list.push(m.indent, col)
+        list.push(tail, layout_at(m, NsyTkIndent, i))
+        return
+    if col == top
+        return
+    var popped = 0
+    while list.len(m.indent) > 1 and top_of(m.indent) > col
+        m.indent = list.take(m.indent, list.len(m.indent) - 1)
+        popped = popped + 1
+    var emitted = popped
+    if top_of(m.indent) != col
+        list.push(m.indent, col)
+        emitted = popped - 1
+        flush_blank(var m)
+        push_held(var m, NsyTkFault(NsyFtInconsistentIndent), m.ls, i)
+    var k = 0
+    while k < emitted
+        list.push(tail, layout_at(m, NsyTkDedent, i))
+        k = k + 1
+
+// Run the machine until it stops: at the end of the text for a final
+// run, or at the last place the text could still change the answer.
+fn run(var m: Mc)
+    while not m.stopped
+        if m.counting
+            step_count(var m)
+        else if list.len(m.pending) > 0
+            hand_out(var m)
+        else
+            step_token(var m)
+
+// ── the lexer as a value ────────────────────────────────────────────
 
 // The lexer's state, between two feeds.
 //
@@ -55,15 +1246,16 @@ use nsytoken
 // caller that constructs one by hand rather than through `new` or
 // `seeded` is on its own — which is what `nsylex.new` exists to say.
 pub struct NsyLexer
-    // Byte offset, in the caller's file, of the next byte `feed` will
-    // read.  Every span this lexer emits is absolute in those
-    // coordinates, which is what lets a hole's token run be found by
-    // the same offset search as the rest of the file.
+    // Byte offset, in the caller's file, of the first byte not yet
+    // turned into tokens, which is where `carry` starts and the next
+    // chunk continues.  Every span this lexer emits is absolute in
+    // those coordinates, which is what lets a hole's token run be
+    // found by the same offset search as the rest of the file.
     at: Int
-    // The bytes of the token currently half-read, retained from the
+    // The bytes after the last complete token, retained from the
     // previous feed.  A chunk boundary in the middle of a string
-    // literal or a number is the only reason this is ever non-empty,
-    // and `carry_len` is what a caller watches to see it happen.
+    // literal or a number is the usual reason this is long, and
+    // `carry_len` is what a caller watches to see it happen.
     carry: Str
     // The indentation stack, in columns, deepest last.  `[0]` at the
     // start of a file and `[0]` again at a clean end.
@@ -111,6 +1303,22 @@ pub struct NsyLexer
     after_fat_arrow: Bool
     // `finish` has run: no further feed is accepted.
     closed: Bool
+    // The previous handed-out token was a binary operator, which makes
+    // the NEWLINE after it provisional.
+    last_binop: Bool
+    // The NEWLINE in `pending` is provisional until the next line's
+    // depth is known, and whether that same NEWLINE also ended a
+    // `match` subject.
+    cont_pending: Bool
+    cont_ends_match: Bool
+    // Comments and blank-line runs seen between lines, kept until the
+    // line after them is resolved so they come out after the NEWLINE
+    // that precedes them.
+    held: [NsyToken]
+    // The blank-line run in progress: its first byte and the byte one
+    // past its last, or -1.
+    blank_from: Int
+    blank_to: Int
 
 // A lexer positioned at the start of a file.
 //
@@ -121,7 +1329,7 @@ pub struct NsyLexer
 //     println("${nsylex.new().at}")
 // ```
 pub fn new() -> NsyLexer
-    todo("novo-syntax.nsylex.new")
+    seeded(0, 0)
 
 // A lexer positioned at an arbitrary byte offset in a file.
 //
@@ -136,7 +1344,16 @@ pub fn new() -> NsyLexer
 // at, which the caller supplies as `column`; a hole is lexed with
 // `column = 0` because an interpolation body has no layout of its own.
 pub fn seeded(offset: Int, column: Int) -> NsyLexer
-    todo("novo-syntax.nsylex.seeded")
+    var indent = [0]
+    if column > 0
+        indent = [0, column]
+    NsyLexer { at: offset, carry: "", indent: indent, brackets: [],
+               bracket_indent: [], match_wait: [], pending: [],
+               counting: false, column: 0, line_opens_block: false,
+               line_has_then: false, after_dot: false, after_fat_arrow: false,
+               closed: false, last_binop: false, cont_pending: false,
+               cont_ends_match: false, held: [], blank_from: 0 - 1,
+               blank_to: 0 - 1 }
 
 // Feed the next run of bytes; take the tokens it completed.
 //
@@ -146,7 +1363,8 @@ pub fn seeded(offset: Int, column: Int) -> NsyLexer
 // order with absolute spans.
 //
 // A chunk that completes no token answers an empty list and a lexer
-// whose `carry` has grown; that is normal and not an error.
+// whose `carry` has grown; that is normal and not an error.  A lexer
+// that `finish` has closed answers no tokens and itself.
 //
 // ```novo
 // use nsylex
@@ -156,7 +1374,11 @@ pub fn seeded(offset: Int, column: Int) -> NsyLexer
 //     println("${list.len(toks)}")
 // ```
 pub fn feed(lx: NsyLexer, chunk: Str) -> (NsyLexer, [NsyToken])
-    todo("novo-syntax.nsylex.feed")
+    if lx.closed
+        return (lx, [])
+    var m = mc_of(lx, lx.carry + chunk, false)
+    run(var m)
+    (lexer_of(m, false), m.out)
 
 // Close the stream: the final NEWLINE if the file did not end on one,
 // one DEDENT per open indentation level, and the EOF.
@@ -165,7 +1387,11 @@ pub fn feed(lx: NsyLexer, chunk: Str) -> (NsyLexer, [NsyToken])
 // comment, and comes back as the matching fault token before the EOF
 // rather than as a silent truncation.
 pub fn finish(lx: NsyLexer) -> (NsyLexer, [NsyToken])
-    todo("novo-syntax.nsylex.finish")
+    if lx.closed
+        return (lx, [])
+    var m = mc_of(lx, lx.carry, true)
+    run(var m)
+    (lexer_of(m, true), m.out)
 
 // Lex a whole source in one call.
 //
@@ -182,34 +1408,87 @@ pub fn finish(lx: NsyLexer) -> (NsyLexer, [NsyToken])
 //     println("${list.len(toks)}")
 // ```
 pub fn lex(src: NsySource) -> [NsyToken]
-    todo("novo-syntax.nsylex.lex")
+    var m = mc_of(new(), src.text, true)
+    run(var m)
+    m.out
 
 // ── asking the machine ──────────────────────────────────────────────
 
 // How many indentation levels are open.  Zero at the start and end of
 // a well-formed file.
 pub fn indent_depth(lx: NsyLexer) -> Int
-    todo("novo-syntax.nsylex.indent_depth")
+    list.len(lx.indent) - 1
 
 // How many brackets are open.  Non-zero means newline synthesis is
 // suppressed, which is why a `match` inside a call needs `match_wait`.
 pub fn bracket_depth(lx: NsyLexer) -> Int
-    todo("novo-syntax.nsylex.bracket_depth")
+    list.len(lx.brackets)
 
 // How many bytes of a half-read token the lexer is holding.
 pub fn carry_len(lx: NsyLexer) -> Int
-    todo("novo-syntax.nsylex.carry_len")
+    str.len(lx.carry)
+
+// The index past the plain string at `q`, or -1 when it runs to the
+// end of the text without closing.  A newline decides it as a fault
+// unless nothing follows the newline.
+fn skip_plain(text: Str, q: Int) -> Int
+    let n = str.len(text)
+    var i = q + 1
+    while i < n
+        let b = at_byte(text, i)
+        if b == '"'
+            return i + 1
+        if b == '\n' and i + 1 < n
+            return i + 1
+        if b == '\\'
+            i = i + 2
+        else
+            i = i + 1
+    0 - 1
+
+// What the held text is in the middle of: 0 nothing, 1 a string, 2 a
+// block comment.  The held text starts between tokens, so reading it
+// forward from its first byte is enough.
+fn open_construct(text: Str) -> Int
+    let n = str.len(text)
+    var i = 0
+    while i < n
+        let b = at_byte(text, i)
+        let b1 = at_byte(text, i + 1)
+        if b == '/' and b1 == '/' or b == '#'
+            i = line_end(text, i)
+        else if b == '/' and b1 == '*'
+            let e = block_comment_end(text, i + 2)
+            if e < 0
+                return 2
+            i = e
+        else if b == '"' and b1 == '"' and at_byte(text, i + 2) == '"'
+            match str.index_from(text, "\"\"\"", i + 3)
+                Some(k) =>
+                    i = k + 3
+                None    =>
+                    return 1
+        else if b == '"'
+            let e = skip_plain(text, i)
+            if e < 0
+                return 1
+            i = e
+        else if b == '\'' and char_lit_len(text, i) > 0
+            i = i + char_lit_len(text, i)
+        else
+            i = i + 1
+    0
 
 // Would more input continue what has been fed so far?
 //
 // A READ-EVAL LOOP'S WHOLE QUESTION, and the reason the lexer is a
 // value.  True when an indentation level is open, a bracket is
 // unclosed, a string literal or block comment is unterminated, or the
-// last line ended on a continuation operator — which is exactly the
-// set of states in which a terminal should print a continuation prompt
-// instead of evaluating.  A caller that answered it by trying to parse
-// and watching for an error would print a diagnostic for every
-// half-typed block.
+// last line ended on a continuation operator or opened a block — which
+// is exactly the set of states in which a terminal should print a
+// continuation prompt instead of evaluating.  A caller that answered
+// it by trying to parse and watching for an error would print a
+// diagnostic for every half-typed block.
 //
 // ```novo
 // use nsylex
@@ -219,7 +1498,13 @@ pub fn carry_len(lx: NsyLexer) -> Int
 //     println("${nsylex.needs_more(lx)}")
 // ```
 pub fn needs_more(lx: NsyLexer) -> Bool
-    todo("novo-syntax.nsylex.needs_more")
+    if lx.closed
+        return false
+    if list.len(lx.indent) > 1 or list.len(lx.brackets) > 0
+        return true
+    if lx.cont_pending or lx.counting and lx.line_opens_block
+        return true
+    open_construct(lx.carry) != 0
 
 // Is the lexer inside a string literal right now?
 //
@@ -228,35 +1513,51 @@ pub fn needs_more(lx: NsyLexer) -> Bool
 // opening one, and a bracket typed inside one should not be
 // auto-paired.
 pub fn in_string(lx: NsyLexer) -> Bool
-    todo("novo-syntax.nsylex.in_string")
+    open_construct(lx.carry) == 1
 
 // Is the lexer inside a `/* … */` comment right now?
 pub fn in_comment(lx: NsyLexer) -> Bool
-    todo("novo-syntax.nsylex.in_comment")
+    open_construct(lx.carry) == 2
 
 // The brackets still open, outermost first — what an editor draws the
 // rainbow with, and what a "closes nothing" diagnostic names.
 pub fn open_brackets(lx: NsyLexer) -> [NsyPunct]
-    todo("novo-syntax.nsylex.open_brackets")
+    list.clone(lx.brackets)
 
 // ── re-lexing an edit ───────────────────────────────────────────────
 
 // The offset a re-lex has to start from to be correct after an edit at
 // `offset`.
 //
-// The answer is the start of the token run that contains `offset`
-// backed up past anything whose lexing depends on what precedes it: a
-// literal's opening quote, a block comment's opener, and the start of
-// the line, since indentation is computed per line.  A language server
-// that re-lexed from the edit itself gets a different stream, because
-// a `"` typed in the middle of a file re-interprets everything after
-// it.
+// The answer is the start of the line the edit is on, backed up to the
+// start of any token that spans the edit: a literal's opening quote, a
+// block comment's opener, and the start of the line, since indentation
+// is computed per line.  A language server that re-lexed from the edit
+// itself gets a different stream, because a `"` typed in the middle of
+// a file re-interprets everything after it.
 //
 // `None` when nothing before the edit can be reused and the file has
-// to be lexed from the top — which is what a large paste or an edit
-// inside an unterminated literal means.
+// to be lexed from the top — which is what an edit inside an
+// unterminated comment means.  An edit on the first line answers
+// `Some(0)`.
 pub fn relex_from(toks: [NsyToken], offset: Int) -> ?Int
-    todo("novo-syntax.nsylex.relex_from")
+    var from = offset
+    for t in toks
+        if t.span.start < offset and offset < t.span.stop
+            if t.kind == NsyTkFault(NsyFtUnterminatedComment)
+                return None
+            if t.span.start < from
+                from = t.span.start
+    var line_start = 0
+    for t in toks
+        if t.kind == NsyTkNewline and t.span.start < from
+            line_start = t.span.start + 1
+    Some(line_start)
+
+// Shift a token by `by` bytes.
+fn shifted(t: NsyToken, by: Int) -> NsyToken
+    NsyToken { kind: t.kind,
+               span: NsySpan { start: t.span.start + by, stop: t.span.stop + by } }
 
 // Splice a freshly lexed run into an existing stream.
 //
@@ -266,5 +1567,26 @@ pub fn relex_from(toks: [NsyToken], offset: Int) -> ?Int
 // deletion).  Every token after the spliced region has its span moved
 // by `shift`, which is the whole reason this is a function rather than
 // a list concatenation the caller writes.
+//
+// The spliced region ends where `fresh` does.  A `fresh` that ends in
+// the EOF replaces the whole tail of `old`, which is what lexing from
+// `at` to the end of the file produces.
 pub fn splice(old: [NsyToken], at: Int, fresh: [NsyToken], shift: Int) -> [NsyToken]
-    todo("novo-syntax.nsylex.splice")
+    var out: [NsyToken] = []
+    for t in old
+        if t.span.start < at
+            list.push(out, t)
+    var fresh_stop = at
+    var ends_file = false
+    for t in fresh
+        list.push(out, t)
+        if t.span.stop > fresh_stop
+            fresh_stop = t.span.stop
+        if t.kind == NsyTkEof
+            ends_file = true
+    if ends_file
+        return out
+    for t in old
+        if t.span.start >= fresh_stop - shift
+            list.push(out, shifted(t, shift))
+    out
