@@ -1,0 +1,1527 @@
+// nsyast.nv — the parse tree, as novo-lang types.
+//
+// The tree records the program as it was WRITTEN.  The compiler's own
+// tree (`compiler/lib/ast.ml`) is a lowered one: `let (a, b) = e`
+// arrives as a temporary and two field reads, `if let` as a two-arm
+// `match`, `a <<= b` as `a = a << b`, and a type alias or a
+// parenthesised type as the type underneath.  A formatter, an outline
+// and a language server need the written form, so every one of those
+// has a node of its own here.
+//
+// A SPAN ON EVERY NODE.  Each syntactic category is a pair: a `kind`
+// enum that says what the node is, wrapped in a struct that carries its
+// span.  So `NsyExpr { kind: NsyExprKind, span }`, and never a span
+// field repeated across forty variants.  The span is a half-open byte
+// range into the source the caller holds (`nsytoken.NsySpan`).
+//
+// A LITERAL IS A NODE.  `NsyLit` carries a span, so an array's length,
+// a register's address, a memory region's base and size and a section's
+// padding keep the spelling a printer reads back with `nsytoken.slice`.
+//
+// WHAT THE TREE CARRIES AND WHAT IT LEAVES IN THE SOURCE.  Identifiers
+// are `Str`, because every consumer compares them by name.  A literal's
+// VALUE is carried, and its SPELLING stays in the source and is reached
+// through the span.  A string literal's decoded value is carried too.
+//
+// WHAT THE TREE DOES NOT CARRY.  Comments and blank lines are tokens in
+// the stream and not nodes; the keyword spelling of `and`/`&&`, `or`/`||`
+// and `not`/`!` is read from the node's span.
+
+use std.str
+use std.list
+use nsytoken
+
+// ── effects ─────────────────────────────────────────────────────────
+
+// The effect labels SPEC § 5.1 defines, plus the polymorphic one.
+//
+// `NsyEffPoly` is the name a generic function binds from a trait's
+// effect parameter: `fn count<S: Read[e]>(s: S) -> Int [e]` writes
+// `e`, and the clause carries `NsyEffPoly("e")`.
+pub enum NsyEffectLabel
+    NsyEffIo
+    NsyEffNet
+    NsyEffAi
+    NsyEffHw
+    NsyEffFs
+    NsyEffFfi
+    NsyEffTime
+    NsyEffRand
+    NsyEffMutate
+    NsyEffMcp
+    NsyEffIpc
+    NsyEffAsync
+    NsyEffExpectInvariant
+    NsyEffPoly(name: Str)
+
+// The label a word spells, or `None` for a word that is not one.
+//
+// ```novo
+// use nsyast
+//
+// fn main() [io]
+//     match nsyast.effect_of("net")
+//         Some(e) => println(nsyast.effect_text(e))
+//         None    => println("not an effect")
+// ```
+pub fn effect_of(word: Str) -> ?NsyEffectLabel
+    match word
+        "io"               =>
+            Some(NsyEffIo)
+        "net"              =>
+            Some(NsyEffNet)
+        "ai"               =>
+            Some(NsyEffAi)
+        "hw"               =>
+            Some(NsyEffHw)
+        "fs"               =>
+            Some(NsyEffFs)
+        "ffi"              =>
+            Some(NsyEffFfi)
+        "time"             =>
+            Some(NsyEffTime)
+        "rand"             =>
+            Some(NsyEffRand)
+        "mutate"           =>
+            Some(NsyEffMutate)
+        "mcp"              =>
+            Some(NsyEffMcp)
+        "ipc"              =>
+            Some(NsyEffIpc)
+        "async"            =>
+            Some(NsyEffAsync)
+        "expect_invariant" =>
+            Some(NsyEffExpectInvariant)
+        _                  =>
+            None
+
+// The word a label is written as.  `NsyEffPoly` answers its own name.
+pub fn effect_text(label: NsyEffectLabel) -> Str
+    match label
+        NsyEffIo              =>
+            "io"
+        NsyEffNet             =>
+            "net"
+        NsyEffAi              =>
+            "ai"
+        NsyEffHw              =>
+            "hw"
+        NsyEffFs              =>
+            "fs"
+        NsyEffFfi             =>
+            "ffi"
+        NsyEffTime            =>
+            "time"
+        NsyEffRand            =>
+            "rand"
+        NsyEffMutate          =>
+            "mutate"
+        NsyEffMcp             =>
+            "mcp"
+        NsyEffIpc             =>
+            "ipc"
+        NsyEffAsync           =>
+            "async"
+        NsyEffExpectInvariant =>
+            "expect_invariant"
+        NsyEffPoly(name)      =>
+            name
+
+// An effect clause as written: the labels, and whether the source wrote
+// the brackets at all.
+//
+// An empty label list is two different programs: `fn go() []` asserts
+// the function is pure, and `fn go()` asserts nothing and asks for
+// inference.  A tree that recorded only the labels would lose the
+// difference on both sides of a parse-print-parse comparison, so the
+// gate could not catch the loss either.
+pub struct NsyEffects
+    labels: [NsyEffectLabel]
+    written: Bool
+    span: NsySpan
+
+// ── literals ────────────────────────────────────────────────────────
+
+// A literal, with its span, which is what makes its SPELLING
+// recoverable.  `255`, `0xFF` and `0b1111_1111` are one value and three
+// nodes.
+pub struct NsyLit
+    kind: NsyLitKind
+    span: NsySpan
+
+// Which literal this is, and its value.  The spelling is the enclosing
+// `NsyLit`'s span.
+pub enum NsyLitKind
+    // An integer that fits 64 bits, with the radix it was written in.
+    NsyLitInt(value: Int, radix: NsyRadix)
+    // The bare 2^63 literal, legal only directly under a unary minus.
+    NsyLitIntMin
+    NsyLitFloat(value: Float)
+    // The decoded value, and `form` for how it was written.  A
+    // triple-quoted literal's value is its source dedented.
+    NsyLitStr(value: Str, form: NsyStrForm)
+    // `'a'`: its value is the byte.
+    NsyLitChar(value: Int)
+    NsyLitBool(value: Bool)
+    NsyLitNull
+    // `()`, the unit value.
+    NsyLitUnit
+
+// ── types ───────────────────────────────────────────────────────────
+
+// A written type, with its span.
+pub struct NsyType
+    kind: NsyTypeKind
+    span: NsySpan
+
+// Which written type this is.  One arm per production of the grammar's
+// type rule.
+pub enum NsyTypeKind
+    // `Str`, `Int`, `Point`, a type parameter's name, and the
+    // module-qualified `m.Point`, which keeps its qualifier.
+    NsyTyName(name: Str)
+    // `[T]`
+    NsyTyList(elem: NsyType)
+    // `[T; N]`.  `len` is a literal node, so `[u8; 0x400]` keeps its
+    // hexadecimal spelling.
+    NsyTyArray(elem: NsyType, len: NsyLit)
+    // `(T, U)`, and `()` as the empty tuple.
+    NsyTyTuple(parts: [NsyType])
+    // `?T`.  `??T` is two of these.
+    NsyTyOpt(inner: NsyType)
+    // `Foo<A, B>`, `m.Foo<A>` and `Result<T, E>`.
+    NsyTyGeneric(name: Str, args: [NsyType])
+    // The heapless family: `Vec[T; N]`, `Deque[T; N]`, `String[N]` and
+    // `Map[K, V; N]`.  `args` is empty for `String`.  The capacity is an
+    // expression, because `Vec[u8; CAP + 4]` is legal.
+    NsyTyFamily(head: Str, args: [NsyType], cap: NsyExpr)
+    // `fn(A, B) -> C [io]`
+    NsyTyFn(params: [NsyType], ret: NsyType, effects: NsyEffects)
+    // `weak T`
+    NsyTyWeak(inner: NsyType)
+    // `dyn Trait`
+    NsyTyDyn(inner: NsyType)
+    // `*T` and `*const T`.
+    NsyTyPtr(inner: NsyType, is_const: Bool)
+    // `(T)`.  Kept because `-> (fn() -> Unit) [mutate]` and
+    // `-> fn() -> Unit [mutate]` bind the clause to different
+    // functions.
+    NsyTyParen(inner: NsyType)
+    // A type the parser could not read.
+    NsyTyError
+
+// The key every impl table files and finds an impl under.
+//
+// `impl Display for [Str]` has to land somewhere a use site can look it
+// up, and the tables are keyed by a string.  ONE function computes that
+// string, so a definition site and a use site cannot disagree.  It is
+// the reference's `Ast.impl_target_key`, including the module qualifier
+// being dropped: `parse.Expr` and `Expr` are one type.
+//
+// `[T; N]` keys as `[T]` does, because the length erases before anything
+// downstream sees it.
+pub fn impl_target_key(ty: NsyType) -> Str
+    match ty.kind
+        NsyTyName(name)               =>
+            strip_qualifier(name)
+        NsyTyGeneric(name, args)      =>
+            strip_qualifier(name)
+        NsyTyList(elem)               =>
+            "list_" + impl_target_key(elem)
+        NsyTyArray(elem, len)         =>
+            "list_" + impl_target_key(elem)
+        NsyTyOpt(inner)               =>
+            "opt_" + impl_target_key(inner)
+        NsyTyTuple(parts)             =>
+            tuple_key(parts)
+        NsyTyWeak(inner)              =>
+            "weak_" + impl_target_key(inner)
+        NsyTyDyn(inner)               =>
+            "dyn_" + impl_target_key(inner)
+        NsyTyPtr(inner, is_const)     =>
+            ptr_key(inner, is_const)
+        NsyTyFn(params, ret, effects) =>
+            fn_key(params, ret)
+        NsyTyFamily(head, args, cap)  =>
+            family_key(head, args)
+        NsyTyParen(inner)             =>
+            impl_target_key(inner)
+        NsyTyError                    =>
+            "?"
+
+fn strip_qualifier(name: Str) -> Str
+    let parts = str.split(name, ".")
+    parts[list.len(parts) - 1]
+
+fn keys_of(parts: [NsyType]) -> [Str]
+    var keys: [Str] = []
+    for p in parts
+        list.push(keys, impl_target_key(p))
+    keys
+
+fn tuple_key(parts: [NsyType]) -> Str
+    if list.len(parts) == 0
+        return "Unit"
+    "tup${list.len(parts)}_" + list.join(keys_of(parts), "_")
+
+fn ptr_key(inner: NsyType, is_const: Bool) -> Str
+    if is_const
+        return "constptr_" + impl_target_key(inner)
+    "ptr_" + impl_target_key(inner)
+
+fn fn_key(params: [NsyType], ret: NsyType) -> Str
+    "fn${list.len(params)}_" + list.join(keys_of(params), "_") + "_ret_" + impl_target_key(ret)
+
+fn family_key(head: Str, args: [NsyType]) -> Str
+    if list.len(args) == 0
+        return head
+    head + "_" + list.join(keys_of(args), "_")
+
+// The type as source text, for a diagnostic.  `[T; N]` comes back with
+// its length as a decimal number.  A heapless capacity that is not an
+// integer literal is shown as `_`, since the text of an expression is
+// the printer's business.
+pub fn type_text(ty: NsyType) -> Str
+    match ty.kind
+        NsyTyName(name)               =>
+            name
+        NsyTyList(elem)               =>
+            "[" + type_text(elem) + "]"
+        NsyTyArray(elem, len)         =>
+            "[" + type_text(elem) + "; " + lit_text(len) + "]"
+        NsyTyTuple(parts)             =>
+            "(" + texts_of(parts) + ")"
+        NsyTyOpt(inner)               =>
+            "?" + type_text(inner)
+        NsyTyGeneric(name, args)      =>
+            name + "<" + texts_of(args) + ">"
+        NsyTyFamily(head, args, cap)  =>
+            family_text(head, args, cap)
+        NsyTyFn(params, ret, effects) =>
+            "fn(" + texts_of(params) + ") -> " + type_text(ret) + effects_text(effects)
+        NsyTyWeak(inner)              =>
+            "weak " + type_text(inner)
+        NsyTyDyn(inner)               =>
+            "dyn " + type_text(inner)
+        NsyTyPtr(inner, is_const)     =>
+            ptr_text(inner, is_const)
+        NsyTyParen(inner)             =>
+            "(" + type_text(inner) + ")"
+        NsyTyError                    =>
+            "?"
+
+fn texts_of(parts: [NsyType]) -> Str
+    var texts: [Str] = []
+    for p in parts
+        list.push(texts, type_text(p))
+    list.join(texts, ", ")
+
+fn ptr_text(inner: NsyType, is_const: Bool) -> Str
+    if is_const
+        return "*const " + type_text(inner)
+    "*" + type_text(inner)
+
+fn family_text(head: Str, args: [NsyType], cap: NsyExpr) -> Str
+    var n = "_"
+    match cap.kind
+        NsyExLit(lit) =>
+            n = lit_text(lit)
+        _             =>
+            pass
+    if list.len(args) == 0
+        return head + "[" + n + "]"
+    head + "[" + texts_of(args) + "; " + n + "]"
+
+fn effects_text(effects: NsyEffects) -> Str
+    if not effects.written
+        return ""
+    var words: [Str] = []
+    for l in effects.labels
+        list.push(words, effect_text(l))
+    " [" + list.join(words, ", ") + "]"
+
+// A literal's value as text: the decimal number, the string's content in
+// quotes, `true`, `null`.  Not the spelling: the printer reads that from
+// the span.
+pub fn lit_text(lit: NsyLit) -> Str
+    match lit.kind
+        NsyLitInt(value, radix) =>
+            str.from_int(value)
+        NsyLitIntMin            =>
+            "9223372036854775808"
+        NsyLitFloat(value)      =>
+            str.from_float_precise(value)
+        NsyLitStr(value, form)  =>
+            "\"" + value + "\""
+        NsyLitChar(value)       =>
+            str.from_int(value)
+        NsyLitBool(value)       =>
+            bool_text(value)
+        NsyLitNull              =>
+            "null"
+        NsyLitUnit              =>
+            "()"
+
+fn bool_text(value: Bool) -> Str
+    if value
+        return "true"
+    "false"
+
+// ── patterns ────────────────────────────────────────────────────────
+
+// A pattern, with its span.
+pub struct NsyPat
+    kind: NsyPatKind
+    span: NsySpan
+
+// Which pattern this is.  One arm per production of the pattern rule.
+pub enum NsyPatKind
+    // `_`
+    NsyPaWild
+    // A literal; `negated` for `-5`.
+    NsyPaLit(lit: NsyLit, negated: Bool)
+    // A binding: `x`.
+    NsyPaVar(name: Str)
+    // `Some(x)`, `Nil`, `Nil()` and `Color.Red`.  `parens` says the
+    // source wrote a parenthesised argument list, empty or not.
+    NsyPaEnum(name: Str, args: [NsyPat], parens: Bool)
+    // `Point { x, y }` and `Point { x, .. }`.  `rest` is the `..`.
+    NsyPaStruct(name: Str, fields: [NsyFieldPat], rest: Bool)
+    // `1..5` and `1..=5`; each bound may be negated.
+    NsyPaRange(low: NsyLit, low_neg: Bool, high: NsyLit, high_neg: Bool, inclusive: Bool)
+    NsyPaTuple(parts: [NsyPat])
+    NsyPaList(parts: [NsyPat])
+    // `p as name`
+    NsyPaAs(inner: NsyPat, name: Str)
+    // `a | b | c`
+    NsyPaOr(parts: [NsyPat])
+    // `[a, b, ...rest]`: the head patterns and the binder for the
+    // tail.  `rest` is `""` for a bare `...` and `"_"` for `..._`.
+    NsyPaCons(heads: [NsyPat], rest: Str)
+    // A pattern the parser could not read.
+    NsyPaError
+
+// One field of a struct pattern.  `pat` is `None` for the shorthand
+// `Point { x }`, which binds `x` to the field of that name.
+pub struct NsyFieldPat
+    name: Str
+    pat: ?NsyPat
+    span: NsySpan
+
+// ── operators ───────────────────────────────────────────────────────
+
+// The binary operators, one per production of the expression cascade.
+pub enum NsyBinOp
+    NsyBinAdd
+    NsyBinSub
+    NsyBinMul
+    NsyBinDiv
+    NsyBinMod
+    NsyBinEq
+    NsyBinNe
+    NsyBinLt
+    NsyBinGt
+    NsyBinLe
+    NsyBinGe
+    NsyBinAnd
+    NsyBinOr
+    NsyBinBAnd
+    NsyBinBOr
+    NsyBinBXor
+    NsyBinShl
+    NsyBinShr
+    NsyBinShrLogical
+    NsyBinRange
+    NsyBinRangeInc
+
+// The prefix operators: `-`, `not` (or `!`), `*` and `~`.
+pub enum NsyUnOp
+    NsyUnNeg
+    NsyUnNot
+    NsyUnDeref
+    NsyUnBNot
+
+// The assignment operators.  `a += b` is `NsyAsgAdd` and NOT the
+// expansion `a = a + b`: the tree keeps what the author wrote.
+pub enum NsyAssignOp
+    NsyAsgEq
+    NsyAsgAdd
+    NsyAsgSub
+    NsyAsgMul
+    NsyAsgDiv
+    NsyAsgMod
+    NsyAsgBAnd
+    NsyAsgBOr
+    NsyAsgBXor
+    NsyAsgShl
+    NsyAsgShr
+    NsyAsgShrLogical
+
+// How tightly an operator binds: the parser's cascade, loosest first,
+// as a number.  The loosest binary operator, `or`, is 2.
+//
+// PUBLIC BECAUSE THE PRINTER IS THE SECOND READER AND CANNOT GUESS.
+// The tree records no parentheses, so `(a + b) * c` and `a + b * c` are
+// the same operators in a different SHAPE; `nsyprint` parenthesises by
+// comparing these numbers, and a grammar change that moves a level has
+// one function to change.
+//
+// The levels are even numbers so the one prefix `not` fits between
+// `and` and comparison: `or` 2, `and` 4, comparison 6, range 8, `|` 10,
+// `^` 12, `&` 14, shifts 16, `+ -` 18, `* / %` 20.  The levels outside
+// the binary operators are `level_pipe`, `level_null`, `level_not`,
+// `level_unary` and `level_postfix`.
+pub fn binop_level(op: NsyBinOp) -> Int
+    match op
+        NsyBinOr         =>
+            2
+        NsyBinAnd        =>
+            4
+        NsyBinEq         =>
+            6
+        NsyBinNe         =>
+            6
+        NsyBinLt         =>
+            6
+        NsyBinGt         =>
+            6
+        NsyBinLe         =>
+            6
+        NsyBinGe         =>
+            6
+        NsyBinRange      =>
+            8
+        NsyBinRangeInc   =>
+            8
+        NsyBinBOr        =>
+            10
+        NsyBinBXor       =>
+            12
+        NsyBinBAnd       =>
+            14
+        NsyBinShl        =>
+            16
+        NsyBinShr        =>
+            16
+        NsyBinShrLogical =>
+            16
+        NsyBinAdd        =>
+            18
+        NsyBinSub        =>
+            18
+        NsyBinMul        =>
+            20
+        NsyBinDiv        =>
+            20
+        NsyBinMod        =>
+            20
+
+// The level of `a |> b`: looser than `??`, which is looser than `or`.
+pub fn level_pipe() -> Int
+    0 - 4
+
+// The level of `a ?? b`.
+pub fn level_null() -> Int
+    0 - 2
+
+// The level of `not e`, between `and` and comparison.
+pub fn level_not() -> Int
+    5
+
+// The level of the prefix operators, `await`, and `as`.
+pub fn level_unary() -> Int
+    22
+
+// The level of a postfix chain and a primary expression.
+pub fn level_postfix() -> Int
+    24
+
+// The operator's spelling.  `and` and `or` answer the word forms.
+pub fn binop_text(op: NsyBinOp) -> Str
+    match op
+        NsyBinAdd        =>
+            "+"
+        NsyBinSub        =>
+            "-"
+        NsyBinMul        =>
+            "*"
+        NsyBinDiv        =>
+            "/"
+        NsyBinMod        =>
+            "%"
+        NsyBinEq         =>
+            "=="
+        NsyBinNe         =>
+            "!="
+        NsyBinLt         =>
+            "<"
+        NsyBinGt         =>
+            ">"
+        NsyBinLe         =>
+            "<="
+        NsyBinGe         =>
+            ">="
+        NsyBinAnd        =>
+            "and"
+        NsyBinOr         =>
+            "or"
+        NsyBinBAnd       =>
+            "&"
+        NsyBinBOr        =>
+            "|"
+        NsyBinBXor       =>
+            "^"
+        NsyBinShl        =>
+            "<<"
+        NsyBinShr        =>
+            ">>"
+        NsyBinShrLogical =>
+            ">>>"
+        NsyBinRange      =>
+            ".."
+        NsyBinRangeInc   =>
+            "..="
+
+// The prefix operator's spelling.  `not` answers the word form.
+pub fn unop_text(op: NsyUnOp) -> Str
+    match op
+        NsyUnNeg   =>
+            "-"
+        NsyUnNot   =>
+            "not "
+        NsyUnDeref =>
+            "*"
+        NsyUnBNot  =>
+            "~"
+
+// The assignment operator's spelling.
+pub fn assign_op_text(op: NsyAssignOp) -> Str
+    match op
+        NsyAsgEq         =>
+            "="
+        NsyAsgAdd        =>
+            "+="
+        NsyAsgSub        =>
+            "-="
+        NsyAsgMul        =>
+            "*="
+        NsyAsgDiv        =>
+            "/="
+        NsyAsgMod        =>
+            "%="
+        NsyAsgBAnd       =>
+            "&="
+        NsyAsgBOr        =>
+            "|="
+        NsyAsgBXor       =>
+            "^="
+        NsyAsgShl        =>
+            "<<="
+        NsyAsgShr        =>
+            ">>="
+        NsyAsgShrLogical =>
+            ">>>="
+
+// ── expressions ─────────────────────────────────────────────────────
+
+// An expression, with its span.
+pub struct NsyExpr
+    kind: NsyExprKind
+    span: NsySpan
+
+// Which expression this is.  One arm per production of the grammar's
+// expression cascade, in the cascade's own order.
+pub enum NsyExprKind
+    NsyExLit(lit: NsyLit)
+    // A name.  `self` and `bsp` are names too.
+    NsyExVar(name: Str)
+    NsyExCall(callee: NsyExpr, args: [NsyCallArg])
+    // `a.b`, and `t.0` with the index as the name.
+    NsyExField(recv: NsyExpr, name: Str)
+    // `a?.b`
+    NsyExSafeField(recv: NsyExpr, name: Str)
+    // `a[i]`
+    NsyExIndex(recv: NsyExpr, index: NsyExpr)
+    // `a[lo:hi:step]`, with every bound optional: `a[1:]`, `a[:]` and
+    // `a[::-1]` are all slices.
+    NsyExSlice(recv: NsyExpr, lo: ?NsyExpr, hi: ?NsyExpr, step: ?NsyExpr)
+    NsyExBinop(op: NsyBinOp, left: NsyExpr, right: NsyExpr)
+    NsyExUnop(op: NsyUnOp, operand: NsyExpr)
+    // `a |> b`
+    NsyExPipe(left: NsyExpr, right: NsyExpr)
+    // `a ?? b`
+    NsyExNullCoalesce(left: NsyExpr, right: NsyExpr)
+    // `e!`
+    NsyExBang(inner: NsyExpr)
+    // `(a, b)`
+    NsyExTuple(parts: [NsyExpr])
+    // `[a, b]`
+    NsyExList(parts: [NsyExpr])
+    // `...e` as an element of a list literal.
+    NsyExSplice(inner: NsyExpr)
+    // `Point { x: 1 }` and `m.Point { x: 1 }`.
+    NsyExStruct(name: Str, fields: [NsyFieldInit])
+    NsyExLambda(lambda: NsyLambda)
+    // `if c then a elif d then b else e`, the one-line form.
+    NsyExTernary(node: NsyTernary)
+    // `if` with an indented block, in expression or statement position.
+    NsyExIf(node: NsyIf)
+    NsyExMatch(node: NsyMatch)
+    NsyExAwait(inner: NsyExpr)
+    // `loop` with `break value`.
+    NsyExLoop(body: [NsyStmt])
+    // `e as T`
+    NsyExCast(inner: NsyExpr, ty: NsyType)
+    // `"a=${e}b"`.  `form` is how the literal was written.
+    NsyExInterp(parts: [NsyInterpPart], form: NsyStrForm)
+    // `[f(x) for x in xs if p(x)]`
+    NsyExListComp(comp: NsyListComp)
+    // `(e)`.  Kept because a printer must know the author's grouping
+    // where the tree would otherwise change shape, and because a
+    // lambda's parameter list shares the spelling.
+    NsyExParen(inner: NsyExpr)
+    // A hole the parser left where it could not read an expression.
+    // It carries nothing: what went wrong is in the parse result's
+    // faults, keyed by the same span.
+    NsyExError
+
+// One argument at a call site.  `label` is the name in `f(x: 1)`;
+// `is_var` is the `var` that passes a variable for writing, `f(var x)`.
+pub struct NsyCallArg
+    label: ?Str
+    is_var: Bool
+    value: NsyExpr
+    span: NsySpan
+
+// One field of a struct literal.
+pub struct NsyFieldInit
+    name: Str
+    value: NsyExpr
+    span: NsySpan
+
+// One piece of an interpolated string.  `format` is the `:spec` after
+// the expression, carried as written.
+pub enum NsyInterpPart
+    NsyIpLit(text: Str, span: NsySpan)
+    NsyIpExpr(value: NsyExpr, format: ?Str, span: NsySpan)
+
+// A lambda: its parameter names and its body.  A parameter is a name or
+// `_`.
+pub struct NsyLambda
+    params: [Str]
+    // The source wrote `(a, b)` or `()` rather than a bare `x =>`.
+    parens: Bool
+    body: NsyLambdaBody
+    span: NsySpan
+
+// A lambda's body is either one expression or an indented block, and the
+// two print differently.
+pub enum NsyLambdaBody
+    NsyLbExpr(value: NsyExpr)
+    NsyLbBlock(body: [NsyStmt])
+
+// The one-line conditional `if c then a elif d then b else e`.
+pub struct NsyTernary
+    cond: NsyExpr
+    then_value: NsyExpr
+    elifs: [NsyTernaryArm]
+    else_value: NsyExpr
+    span: NsySpan
+
+// One `elif` of a one-line conditional.
+pub struct NsyTernaryArm
+    cond: NsyExpr
+    value: NsyExpr
+    span: NsySpan
+
+// What an `if` tests: an expression, or `let`/`var` binding a pattern
+// to a value (`if let Some(x) = e`).
+pub enum NsyCondition
+    NsyCondExpr(value: NsyExpr)
+    NsyCondBind(is_var: Bool, pat: NsyPat, subject: NsyExpr)
+
+// `if` with indented blocks, in expression position and as a statement.
+// The `elif`, `else if` and `else` branches follow in `branches` in
+// source order; the last one has no condition when it is the `else`.
+pub struct NsyIf
+    cond: NsyCondition
+    then_body: [NsyStmt]
+    branches: [NsyBranch]
+    span: NsySpan
+
+// One further branch of an `if`.  `cond` is `None` for the final
+// `else`.  `elif_word` is true for `elif` and false for `else if`.
+pub struct NsyBranch
+    cond: ?NsyCondition
+    elif_word: Bool
+    body: [NsyStmt]
+    span: NsySpan
+
+// A `match`: what is matched, and the arms.
+pub struct NsyMatch
+    subject: NsyExpr
+    arms: [NsyMatchArm]
+    span: NsySpan
+
+// One arm: a pattern, an optional guard, and a body.
+pub struct NsyMatchArm
+    pat: NsyPat
+    // `Some(x) if x > 0 =>`
+    guard: ?NsyExpr
+    body: NsyArmBody
+    span: NsySpan
+
+// An arm's body: one expression, an indented block, or a one-line
+// `return`, `break`, `continue` or assignment.
+pub enum NsyArmBody
+    NsyAbExpr(value: NsyExpr)
+    NsyAbBlock(body: [NsyStmt])
+    NsyAbStmt(stmt: NsyStmt)
+
+// `[f(x) for x in xs if p(x)]`.
+pub struct NsyListComp
+    elem: NsyExpr
+    binder: NsyPat
+    source: NsyExpr
+    filter: ?NsyExpr
+    span: NsySpan
+
+// ── statements ──────────────────────────────────────────────────────
+
+// A statement, with its span.
+pub struct NsyStmt
+    kind: NsyStmtKind
+    span: NsySpan
+
+// Which statement this is.  One arm per production of the statement
+// rule.
+pub enum NsyStmtKind
+    // `let x = e`, `let mut x: T = e`.  `name` may be `_`.
+    NsyStLet(name: Str, is_mut: Bool, ty: ?NsyType, value: NsyExpr)
+    NsyStVar(name: Str, ty: ?NsyType, value: NsyExpr)
+    // `let (a, b) = e` and `var (a, b) = e`.
+    NsyStLetTuple(is_var: Bool, pats: [NsyPat], value: NsyExpr)
+    // `let Some(x) = e else return`.  `inline_else` says the `else`
+    // body is the one-line statement `else_body` holds rather than an
+    // indented block.
+    NsyStLetElse(is_var: Bool, pat: NsyPat, value: NsyExpr, else_body: [NsyStmt], inline_else: Bool)
+    NsyStAssign(target: NsyExpr, op: NsyAssignOp, value: NsyExpr)
+    NsyStExpr(value: NsyExpr)
+    // `for x in xs`, and `for x: T in xs` with the type.
+    NsyStFor(binder: NsyPat, ty: ?NsyType, source: NsyExpr, body: [NsyStmt])
+    NsyStWhile(cond: NsyExpr, body: [NsyStmt])
+    NsyStReturn(value: ?NsyExpr)
+    NsyStBreak(value: ?NsyExpr)
+    NsyStContinue
+    // A declaration written inside a body: a nested `fn`, `struct` or
+    // `enum`.
+    NsyStDecl(decl: NsyDecl)
+    NsyStPass
+    // `system` followed by an indented block.
+    NsyStSystem(body: [NsyStmt])
+    // `wrapping` followed by an indented block.
+    NsyStWrapping(body: [NsyStmt])
+    NsyStAsm(block: NsyAsmBlock)
+    // An effect-discharge block, SPEC § 5.4: the labels it erases from
+    // what propagates out, and the body it erases them from.
+    NsyStDischarge(effects: NsyEffects, body: [NsyStmt])
+    // A statement the parser could not read.  Statement position is
+    // where recovery resumes.
+    NsyStError
+
+// `asm <arch> { "instr" } clobbers "a", "b"` and the indented operand
+// form.
+pub struct NsyAsmBlock
+    arch: Str
+    template: Str
+    // The one-line form `asm arch { "t" }`.
+    inline: Bool
+    items: [NsyAsmItem]
+    span: NsySpan
+
+// One line of an `asm` block's operand list.
+pub enum NsyAsmItem
+    NsyAsmIn(op: NsyAsmOperand)
+    NsyAsmOut(op: NsyAsmOperand)
+    // A clobber: the register name, with its span.
+    NsyAsmClobber(text: Str, span: NsySpan)
+
+// One operand of an `asm` block: the name it binds, the expression or
+// the type it carries, and its constraint string.
+pub struct NsyAsmOperand
+    name: Str
+    value: ?NsyExpr
+    ty: ?NsyType
+    constraint: Str
+    span: NsySpan
+
+// ── declarations ────────────────────────────────────────────────────
+
+// A declaration, with its span.
+pub struct NsyDecl
+    kind: NsyDeclKind
+    span: NsySpan
+
+// Which declaration this is.  One arm per declaration form the language
+// has, the embedded ones included.
+pub enum NsyDeclKind
+    NsyDcFn(decl: NsyFn)
+    NsyDcStruct(decl: NsyStruct)
+    NsyDcEnum(decl: NsyEnum)
+    NsyDcErrorKind(decl: NsyErrorKind)
+    NsyDcStateMachine(decl: NsyStateMachine)
+    NsyDcRegister(decl: NsyRegister)
+    NsyDcPeripheral(decl: NsyPeripheral)
+    NsyDcPeripheralType(decl: NsyPeripheralType)
+    NsyDcMemoryMap(decl: NsyMemoryMap)
+    NsyDcVectorTable(decl: NsyVectorTable)
+    NsyDcBsp(decl: NsyBsp)
+    NsyDcTrait(decl: NsyTrait)
+    NsyDcImpl(decl: NsyImpl)
+    NsyDcUse(decl: NsyUse)
+    NsyDcPrompt(decl: NsyPrompt)
+    NsyDcAlias(decl: NsyAlias)
+    NsyDcFrame(decl: NsyFrame)
+    NsyDcConst(decl: NsyConst)
+    NsyDcStatic(decl: NsyStatic)
+    // `@when(cond)` on a line of its own: the condition guarding the
+    // declaration under it, SPEC § 9.6.
+    NsyDcWhen(cond: NsyExpr)
+    // Script mode: a statement at file level.
+    NsyDcStmt(stmt: NsyStmt)
+    // A declaration the parser could not read.
+    NsyDcError
+
+// An annotation: `@derive(Eq)`, `@satisfies(REQ-001)`, `@test`,
+// `@intent.verify(x)`.  A dotted name is carried whole.
+pub struct NsyAnnot
+    name: Str
+    args: [NsyAnnArg]
+    // The source wrote parentheses, possibly with nothing in them.
+    parens: Bool
+    span: NsySpan
+
+// One argument of an annotation.  `label` is the name in
+// `@rename(to: "x")` or `@when(uart = "semihost")`.
+pub struct NsyAnnArg
+    label: ?Str
+    value: NsyAnnValue
+    span: NsySpan
+
+// The value of an annotation argument.
+pub enum NsyAnnValue
+    // A string, integer, float, `true` or `false`.
+    NsyAvLit(lit: NsyLit)
+    // A word as written: an identifier, `system`, or a hyphenated
+    // requirement id such as `REQ-DNS-001`, whose digits keep their
+    // leading zeros.
+    NsyAvName(text: Str)
+
+// The annotation of that name, or `None`.
+pub fn find_annot(annots: [NsyAnnot], name: Str) -> ?NsyAnnot
+    for a in annots
+        if a.name == name
+            return Some(a)
+    None
+
+// A function declaration.
+//
+// `pub` IS A FIELD HERE, AND NOT A SYNTHETIC ANNOTATION.  The reference
+// carries visibility as an annotation named `"pub"` that the parser
+// adds, and the printer has to split it back out at every site.
+pub struct NsyFn
+    annots: [NsyAnnot]
+    is_pub: Bool
+    is_async: Bool
+    is_const: Bool
+    name: Str
+    tparams: [NsyTypeParam]
+    params: [NsyParam]
+    ret: ?NsyType
+    // `-> readonly T`.
+    ret_readonly: Bool
+    effects: NsyEffects
+    // False for the body-less form an `@ffi` declaration takes.
+    has_body: Bool
+    body: [NsyStmt]
+    span: NsySpan
+
+// One bound of a type parameter: the trait, and the effect argument it
+// binds.  `S: Read[e]` is the bound `Read` with `binds_effect` `e`: the
+// name this function binds the trait's effect parameter under, which the
+// clause may then mention as `NsyEffPoly("e")`.
+pub struct NsyBound
+    name: Str
+    binds_effect: ?Str
+    span: NsySpan
+
+// One type parameter and its bounds, `T: Ord + Display`.
+pub struct NsyTypeParam
+    name: Str
+    bounds: [NsyBound]
+    span: NsySpan
+
+// How a parameter is passed.
+pub enum NsyParamMode
+    NsyPmPlain
+    // `mut x: T`
+    NsyPmMut
+    // `var x: T`
+    NsyPmVar
+
+// One parameter.  `ty` is `None` for `self`, `var self` and `mut self`.
+// `name` is `_` for an unused one.
+pub struct NsyParam
+    mode: NsyParamMode
+    name: Str
+    ty: ?NsyType
+    default: ?NsyExpr
+    span: NsySpan
+
+// `struct Name<T>` and its fields.
+pub struct NsyStruct
+    annots: [NsyAnnot]
+    is_pub: Bool
+    name: Str
+    tparams: [NsyTypeParam]
+    fields: [NsyField]
+    span: NsySpan
+
+// The byte order a wire-layout member was annotated with.
+pub enum NsyEndian
+    NsyEndNone
+    NsyEndBig
+    NsyEndLittle
+
+// The byte order the annotations of a member ask for: `@be` and
+// `@big_endian`, or `@le` and `@little_endian`.  The last one written
+// wins.
+pub fn endian_of(annots: [NsyAnnot]) -> NsyEndian
+    var out = NsyEndNone
+    for a in annots
+        if a.name == "be" or a.name == "big_endian"
+            out = NsyEndBig
+        else if a.name == "le" or a.name == "little_endian"
+            out = NsyEndLittle
+    out
+
+// One struct member.  The annotations are the ones written on the same
+// line before the name.
+pub struct NsyField
+    annots: [NsyAnnot]
+    // `var` or `mut` was written.
+    is_mut: Bool
+    name: Str
+    ty: NsyType
+    default: ?NsyExpr
+    span: NsySpan
+
+// `enum Name<T>` and its variants.  The parser drops no bound: a
+// bound written on an enum's parameter is in `tparams`.
+pub struct NsyEnum
+    annots: [NsyAnnot]
+    is_pub: Bool
+    name: Str
+    tparams: [NsyTypeParam]
+    variants: [NsyVariant]
+    span: NsySpan
+
+// One enum variant and the fields it carries.
+pub struct NsyVariant
+    name: Str
+    fields: [NsyVariantField]
+    span: NsySpan
+
+// One field of a variant: `Some(value: T)` gives `value` and `T`.
+pub struct NsyVariantField
+    name: Str
+    ty: NsyType
+    span: NsySpan
+
+// `error_kind Name`: variants that each carry a short code string.
+pub struct NsyErrorKind
+    name: Str
+    variants: [NsyErrorVariant]
+    span: NsySpan
+
+// One `error_kind` variant, with the short code string that is the
+// whole point of the form: `NotFound code: "E404"`.
+pub struct NsyErrorVariant
+    name: Str
+    fields: [NsyVariantField]
+    code: Str
+    span: NsySpan
+
+// `state_machine Name`: states, events and transitions.
+pub struct NsyStateMachine
+    name: Str
+    states: [NsyVariant]
+    events: [NsyVariant]
+    transitions: [NsyTransition]
+    span: NsySpan
+
+// One transition: a state pattern, an event pattern, an optional guard,
+// and the state to move to.
+pub struct NsyTransition
+    state_pat: NsyPat
+    event_pat: NsyPat
+    guard: ?NsyExpr
+    target: NsyExpr
+    span: NsySpan
+
+// `register NAME at 0xADDR : u32` and its bitfields.  `addr` is a
+// literal NODE, so its spelling survives: a register map is read against
+// a datasheet, and `0x00000000` rendered back as `0x0` stops lining up
+// with it.
+pub struct NsyRegister
+    name: Str
+    addr: NsyLit
+    // 8, 16, 32 or 64.
+    width: Int
+    fields: [NsyRegField]
+    // `register CNF[32] at 0x700 stride 4`: the count and the stride in
+    // bytes, for a computed-address array.
+    count: ?NsyLit
+    stride: ?NsyLit
+    span: NsySpan
+
+// One bitfield of a register: `field NAME : bits [at offset]`.
+pub struct NsyRegField
+    name: Str
+    bits: Int
+    // `None` when the source wrote no `at`.
+    offset: ?Int
+    span: NsySpan
+
+// A block of registers at a shared base.  Each nested register's `addr`
+// is an OFFSET from `base`.
+pub struct NsyPeripheral
+    name: Str
+    base: NsyLit
+    registers: [NsyRegister]
+    span: NsySpan
+
+// `peripheral type Name`: registers with no base, instantiated later.
+pub struct NsyPeripheralType
+    is_pub: Bool
+    name: Str
+    registers: [NsyRegister]
+    span: NsySpan
+
+// `memory_map NAME`: the regions and section placements a linker script
+// is generated from, in source order.
+pub struct NsyMemoryMap
+    name: Str
+    items: [NsyMapItem]
+    span: NsySpan
+
+// One line of a memory map.
+pub struct NsyMapItem
+    kind: NsyMapItemKind
+    span: NsySpan
+
+// What a memory-map line is: a region, the entry symbol, or a section.
+pub enum NsyMapItemKind
+    // `region NAME at ADDR size SIZE`
+    NsyMiRegion(name: Str, base: NsyLit, size: NsySize)
+    // `entry_point SYMBOL`
+    NsyMiEntry(symbol: Str)
+    // `section .name in REGION` and its tail.
+    NsyMiSection(name: Str, region: Str, tail: NsySectionTail)
+
+// A size: a number and the optional unit suffix, `512K`, `0x2000`.
+pub struct NsySize
+    lit: NsyLit
+    // `""` when none was written, else `K`, `KB`, `M`, `MB`, `G`, `GB`
+    // as written.
+    unit: Str
+
+// What follows `section .name in REGION`.
+pub enum NsySectionTail
+    NsyStNone
+    // `load_to RAM`: stored in the region, copied to this one at reset.
+    NsyStLoadTo(target: Str)
+    // `pad_to SIZE`
+    NsyStPadTo(size: NsySize)
+    // `words [0x1, 0x2]`
+    NsyStWords(words: [NsyLit])
+
+// `vector_table <arch> [at 0xADDR]`: the exception vector table.
+pub struct NsyVectorTable
+    arch: Str
+    addr: ?NsyLit
+    // `(slot name, symbol)` in source order.
+    slots: [NsySlot]
+    irqs: NsyIrqSource
+    span: NsySpan
+
+// One vector-table slot: the slot's name and the handler symbol bound to
+// it.
+pub struct NsySlot
+    name: Str
+    symbol: Str
+    span: NsySpan
+
+// Where a vector table's chip interrupt slots come from: a `bsp`
+// declaration, an inline list, or nowhere.
+pub enum NsyIrqSource
+    // `irqs from bsp.Nrf52840`; the namespace is `bsp` or a word.
+    NsyIrqFromBsp(ns: Str, name: Str)
+    // `irqs uart0 = 2, rtc0 = 11`
+    NsyIrqInline(slots: [NsyIrqSlot])
+    NsyIrqNone
+
+// One inline interrupt slot: a name and a vector number.
+pub struct NsyIrqSlot
+    name: Str
+    vector: NsyLit
+    span: NsySpan
+
+// `bsp Name`: a board's description in one declaration.  The members
+// are a list in source order, each with its span, so a comment written
+// against a member stays with it.
+pub struct NsyBsp
+    name: Str
+    members: [NsyBspMember]
+    span: NsySpan
+
+// One member of a `bsp` declaration.
+pub struct NsyBspMember
+    kind: NsyBspMemberKind
+    span: NsySpan
+
+// What a `bsp` member is.
+pub enum NsyBspMemberKind
+    // `arch "arm"`, `chip "..."`, `vendor "..."`, `target_triple "..."`,
+    // `runtime "..."`, `startup "novo"`, `irq_suffix "..."`: the word
+    // and its string.
+    NsyBmText(key: Str, value: Str)
+    // `cpu_clock_hz 64000000`
+    NsyBmNumber(key: Str, value: NsyLit)
+    // `irq NAME vector N` with an optional `alias a, b`.
+    NsyBmIrq(name: Str, vector: NsyLit, aliases: [Str])
+    // `board` and `devices`: an indented block of word lines.
+    NsyBmBlock(key: Str, lines: [NsyBspLine])
+    NsyBmMemoryMap(value: NsyMemoryMap)
+    NsyBmPeripheral(value: NsyPeripheral)
+
+// One line of a `board` or `devices` block: a name and the words after
+// it.
+pub struct NsyBspLine
+    name: Str
+    words: [NsyBspWord]
+    span: NsySpan
+
+// One word of a `bsp` block line.
+pub enum NsyBspWord
+    NsyBwName(text: Str)
+    NsyBwNumber(lit: NsyLit)
+    NsyBwText(text: Str)
+
+// `trait Name<T>[e]`: its super-traits, its members and its associated
+// types.
+pub struct NsyTrait
+    annots: [NsyAnnot]
+    is_pub: Bool
+    name: Str
+    tparams: [NsyTypeParam]
+    // `trait FrameTransport[e]`: the names a member's clause may
+    // mention, each supplied concretely by every impl.
+    effect_params: [Str]
+    // Super-traits: `trait Ord: Eq`.
+    bounds: [Str]
+    assoc_types: [NsyAssocType]
+    members: [NsyTraitMember]
+    span: NsySpan
+
+// A trait member is either a required signature or a default method.
+pub enum NsyTraitMember
+    // A signature with no body.
+    NsyTmSig(sig: NsyFnSig)
+    // A default method.
+    NsyTmDefault(decl: NsyFn)
+
+// A method signature with no body: a trait's required member.
+pub struct NsyFnSig
+    is_async: Bool
+    name: Str
+    tparams: [NsyTypeParam]
+    params: [NsyParam]
+    ret: ?NsyType
+    ret_readonly: Bool
+    effects: NsyEffects
+    span: NsySpan
+
+// `type Item` and `type Item = Str`.
+pub struct NsyAssocType
+    name: Str
+    default: ?NsyType
+    span: NsySpan
+
+// An `impl` block.  `trait_name` is empty for an inherent impl.
+//
+// `target` is the type as WRITTEN, and `nsyast.impl_target_key` is how it
+// becomes a table key; the key is not stored beside it.
+pub struct NsyImpl
+    trait_name: Str
+    trait_args: [NsyType]
+    // What this impl SUPPLIES for the trait's effect parameter:
+    // `impl FrameTransport[net, ipc] for UdsChan`.
+    effects: NsyEffects
+    target: NsyType
+    assoc_types: [NsyAssocBind]
+    fns: [NsyFn]
+    // The body is the single line `pass`.
+    pass_body: Bool
+    span: NsySpan
+
+// `type Item = Int` inside an impl: an associated type bound to a
+// concrete one.
+pub struct NsyAssocBind
+    name: Str
+    ty: NsyType
+    span: NsySpan
+
+// One name of `use a.b.{c, d as e}`.
+pub struct NsyUseName
+    name: Str
+    rename: ?Str
+    span: NsySpan
+
+// `use a.b`, `use a.b.{c, d}`, `use a.*`, `use a.b as c` and
+// `pub use …`.
+pub struct NsyUse
+    path: [Str]
+    // `None` is the whole module; `Some` is `use a.b.{c, d}`.
+    names: ?[NsyUseName]
+    // `use ml.core as core`.  Spelled `bind_as` because `alias` is a
+    // reserved word.
+    bind_as: ?Str
+    // `use ml.*`: `path` is the PREFIX, not a module.
+    glob: Bool
+    // `pub use …`: a re-export.
+    is_pub: Bool
+    span: NsySpan
+
+// `prompt Name(params) = "text"`, and `prompt Name: Base` with items.
+pub struct NsyPrompt
+    name: Str
+    params: [NsyParam]
+    body: Str
+    // A prompt derived from another one.
+    base: ?Str
+    items: [NsyPromptItem]
+    span: NsySpan
+
+// One line of a derived prompt: `append "text"` or `param = expr`.
+pub struct NsyPromptItem
+    kind: NsyPromptItemKind
+    span: NsySpan
+
+// What a derived prompt's line is.
+pub enum NsyPromptItemKind
+    NsyPiAppend(text: Str)
+    NsyPiOverride(name: Str, value: NsyExpr)
+
+// `alias Name<T> = <type>`: a NAME for a type, not a new type.
+pub struct NsyAlias
+    annots: [NsyAnnot]
+    is_pub: Bool
+    name: Str
+    tparams: [NsyTypeParam]
+    ty: NsyType
+    span: NsySpan
+
+// `frame Name = A ++ B`: an ordered stack of wire-layout structs.
+pub struct NsyFrame
+    name: Str
+    layers: [NsyFrameLayer]
+    span: NsySpan
+
+// One layer of a frame: a struct name, or `[Name]` for a repeated one.
+pub struct NsyFrameLayer
+    name: Str
+    bracketed: Bool
+    span: NsySpan
+
+// `const NAME[: T] = expr`, comptime-evaluated and inlined at its use
+// sites.  A `const fn` is an `NsyFn` with `is_const`.
+pub struct NsyConst
+    is_pub: Bool
+    name: Str
+    ty: ?NsyType
+    value: NsyExpr
+    span: NsySpan
+
+// `static NAME : [u8; N] [at 0xADDR]`: an addressable byte buffer,
+// placed by the linker or at a fixed address.
+pub struct NsyStatic
+    is_pub: Bool
+    name: Str
+    size: NsyLit
+    // `static BUF : [u8; 64] at 0x2000_0000`, or `None` for a linker
+    // placement.
+    addr: ?NsyLit
+    span: NsySpan
+
+// ── the file ────────────────────────────────────────────────────────
+
+// One parsed file: its declarations and the span they cover.
+pub struct NsyTree
+    decls: [NsyDecl]
+    span: NsySpan
+
+// The span of a declaration.
+pub fn decl_span(decl: NsyDecl) -> NsySpan
+    decl.span
+
+// The name a declaration introduces, or `""` for the ones that introduce
+// none: a `use`, a `@when` marker, a bare statement in script mode.  A
+// script-mode `let` introduces its binding.
+pub fn decl_name(decl: NsyDecl) -> Str
+    match decl.kind
+        NsyDcFn(d)             =>
+            d.name
+        NsyDcStruct(d)         =>
+            d.name
+        NsyDcEnum(d)           =>
+            d.name
+        NsyDcErrorKind(d)      =>
+            d.name
+        NsyDcStateMachine(d)   =>
+            d.name
+        NsyDcRegister(d)       =>
+            d.name
+        NsyDcPeripheral(d)     =>
+            d.name
+        NsyDcPeripheralType(d) =>
+            d.name
+        NsyDcMemoryMap(d)      =>
+            d.name
+        NsyDcVectorTable(d)    =>
+            d.arch
+        NsyDcBsp(d)            =>
+            d.name
+        NsyDcTrait(d)          =>
+            d.name
+        NsyDcImpl(d)           =>
+            impl_name(d)
+        NsyDcUse(d)            =>
+            ""
+        NsyDcPrompt(d)         =>
+            d.name
+        NsyDcAlias(d)          =>
+            d.name
+        NsyDcFrame(d)          =>
+            d.name
+        NsyDcConst(d)          =>
+            d.name
+        NsyDcStatic(d)         =>
+            d.name
+        NsyDcWhen(c)           =>
+            ""
+        NsyDcStmt(s)           =>
+            stmt_name(s)
+        NsyDcError             =>
+            ""
+
+fn impl_name(d: NsyImpl) -> Str
+    impl_target_key(d.target)
+
+fn stmt_name(s: NsyStmt) -> Str
+    match s.kind
+        NsyStLet(name, is_mut, ty, value) =>
+            name
+        NsyStVar(name, ty, value)         =>
+            name
+        _                                 =>
+            ""
+
+// Is the declaration `pub`?
+pub fn decl_is_pub(decl: NsyDecl) -> Bool
+    match decl.kind
+        NsyDcFn(d)             =>
+            d.is_pub
+        NsyDcStruct(d)         =>
+            d.is_pub
+        NsyDcEnum(d)           =>
+            d.is_pub
+        NsyDcPeripheralType(d) =>
+            d.is_pub
+        NsyDcTrait(d)          =>
+            d.is_pub
+        NsyDcUse(d)            =>
+            d.is_pub
+        NsyDcAlias(d)          =>
+            d.is_pub
+        NsyDcConst(d)          =>
+            d.is_pub
+        NsyDcStatic(d)         =>
+            d.is_pub
+        _                      =>
+            false
+
+// The annotations on a declaration, in source order.
+pub fn decl_annots(decl: NsyDecl) -> readonly [NsyAnnot]
+    match decl.kind
+        NsyDcFn(d)     =>
+            d.annots
+        NsyDcStruct(d) =>
+            d.annots
+        NsyDcEnum(d)   =>
+            d.annots
+        NsyDcTrait(d)  =>
+            d.annots
+        NsyDcAlias(d)  =>
+            d.annots
+        _              =>
+            []
+
+// A short kind word for a declaration, `"fn"`, `"struct"`, `"impl"`,
+// for an outline, a diagnostic and a corpus comparison.
+pub fn decl_kind_name(decl: NsyDecl) -> Str
+    match decl.kind
+        NsyDcFn(d)             =>
+            "fn"
+        NsyDcStruct(d)         =>
+            "struct"
+        NsyDcEnum(d)           =>
+            "enum"
+        NsyDcErrorKind(d)      =>
+            "error_kind"
+        NsyDcStateMachine(d)   =>
+            "state_machine"
+        NsyDcRegister(d)       =>
+            "register"
+        NsyDcPeripheral(d)     =>
+            "peripheral"
+        NsyDcPeripheralType(d) =>
+            "peripheral_type"
+        NsyDcMemoryMap(d)      =>
+            "memory_map"
+        NsyDcVectorTable(d)    =>
+            "vector_table"
+        NsyDcBsp(d)            =>
+            "bsp"
+        NsyDcTrait(d)          =>
+            "trait"
+        NsyDcImpl(d)           =>
+            "impl"
+        NsyDcUse(d)            =>
+            "use"
+        NsyDcPrompt(d)         =>
+            "prompt"
+        NsyDcAlias(d)          =>
+            "alias"
+        NsyDcFrame(d)          =>
+            "frame"
+        NsyDcConst(d)          =>
+            "const"
+        NsyDcStatic(d)         =>
+            "static"
+        NsyDcWhen(c)           =>
+            "when"
+        NsyDcStmt(s)           =>
+            "stmt"
+        NsyDcError             =>
+            "error"

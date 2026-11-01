@@ -8,10 +8,11 @@ package opens a file. Source arrives as a string the caller already holds,
 and every answer is a value.
 
 The package is being built in layers. The lexer and the types it produces are
-in this release: `nsytoken` and `nsylex`. The parser, the syntax tree, the
-visitor, the printer, name resolution, the per-function effect rows and the
-editor queries are **NOT IMPLEMENTED**: their declarations are kept in
-`planned/` and are not part of the package.
+in this release: `nsytoken` and `nsylex`, and the syntax tree's types and the
+functions on them: `nsyast`. The parser, the visitor, the printer, name
+resolution, the per-function effect rows and the editor queries are **NOT
+IMPLEMENTED**: their declarations are kept in `planned/` and are not part of
+the package.
 
 ## What it is
 
@@ -66,6 +67,7 @@ Build and test with `novo pkg build` and `novo test tests`.
 | --- | --- |
 | `nsytoken` | The span, the source with its line table, the keyword and punctuation tables, the trivia kinds, the lexical faults, the token itself, and the decoders for string escapes. |
 | `nsylex` | The lexer as a value. Feed it bytes and drain the tokens they completed, or lex a whole file in one call. |
+| `nsyast` | The syntax tree as types, with a span on every node. It records the program as written, so `let (a, b) = e`, `if let` and `a <<= b` have nodes of their own. Beside the types: the effect words, the operator spellings and binding levels, the key an impl is filed under, and the accessors that answer one fact about any declaration. |
 
 ## How to choose an entry point
 
@@ -119,8 +121,8 @@ tokens, with the same absolute spans, as lexing it whole.
 
 ## What is not included
 
-- **A parser, a syntax tree, a printer, name resolution, effect rows and
-  editor queries.** These are **NOT IMPLEMENTED**. Their declarations are in
+- **A parser, a visitor, a printer, name resolution, effect rows and editor
+  queries.** These are **NOT IMPLEMENTED**. Their declarations are in
   `planned/src` and their tests in `planned/tests`.
 - **Blank lines inside brackets.** A newline inside a bracket is suppressed, so
   a blank line there is not reported as trivia. A comment there is.
@@ -152,6 +154,7 @@ novo test tests/nsytoken_tests.nv        # spans, the keyword and punctuation ta
 novo test tests/nsytoken_edge_tests.nv   # every punctuation, escape and string value
 novo test tests/nsylex_tests.nv          # the layout contract, and the lexer as a value
 novo test tests/nsylex_edge_tests.nv     # numbers, strings, comments, faults, pieces, re-lexing
+novo test tests/nsyast_tests.nv          # the tree's functions, over values built by hand
 ```
 
 The vectors in the first and third suites are the reference front end's own. The

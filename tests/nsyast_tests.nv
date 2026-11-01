@@ -1,0 +1,347 @@
+// nsyast_tests.nv — the tree's own functions, over values built by hand.
+//
+// The parser suites check the tree against the compiler's; these check
+// what `nsyast` computes from a tree: the effect words, the operator
+// tables and levels, the key an impl is filed under, the text of a type,
+// and the accessors that answer one fact about any declaration.  The
+// values are built here so that this suite does not depend on the parser.
+//
+//   novo test tests/nsyast_tests.nv
+
+use std.list
+use std.test
+use nsytoken
+use nsyast
+
+fn sp() -> NsySpan
+    NsySpan { start: 0, stop: 0 }
+
+fn eff(labels: [NsyEffectLabel], written: Bool) -> NsyEffects
+    NsyEffects { labels: labels, written: written, span: sp() }
+
+fn lit_of(kind: NsyLitKind) -> NsyLit
+    NsyLit { kind: kind, span: sp() }
+
+fn int_lit(v: Int) -> NsyLit
+    lit_of(NsyLitInt(v, NsyRadixDec))
+
+fn ex(kind: NsyExprKind) -> NsyExpr
+    NsyExpr { kind: kind, span: sp() }
+
+fn int_ex(v: Int) -> NsyExpr
+    ex(NsyExLit(int_lit(v)))
+
+fn t(kind: NsyTypeKind) -> NsyType
+    NsyType { kind: kind, span: sp() }
+
+fn named(n: Str) -> NsyType
+    t(NsyTyName(n))
+
+fn dc(kind: NsyDeclKind) -> NsyDecl
+    NsyDecl { kind: kind, span: NsySpan { start: 3, stop: 9 } }
+
+fn annot(n: Str) -> NsyAnnot
+    NsyAnnot { name: n, args: [], parens: false, span: sp() }
+
+// ── effects ─────────────────────────────────────────────────────────
+
+fn all_labels() -> [NsyEffectLabel]
+    [NsyEffIo, NsyEffNet, NsyEffAi, NsyEffHw, NsyEffFs, NsyEffFfi, NsyEffTime,
+     NsyEffRand, NsyEffMutate, NsyEffMcp, NsyEffIpc, NsyEffAsync, NsyEffExpectInvariant]
+
+@test
+fn test_effect_words_round_trip() [io]
+    for l in all_labels()
+        let w = nsyast.effect_text(l)
+        match nsyast.effect_of(w)
+            Some(back) => test.assert_eq(nsyast.effect_text(back), w)
+            None       => test.fail("no label for " + w)
+
+@test
+fn test_effect_of_a_word_that_is_not_one_is_none() [io]
+    test.assert(nsyast.effect_of("e") == None)
+    test.assert(nsyast.effect_of("") == None)
+
+@test
+fn test_a_polymorphic_label_answers_its_name() [io]
+    test.assert_eq(nsyast.effect_text(NsyEffPoly("e")), "e")
+
+// ── operators ───────────────────────────────────────────────────────
+
+fn all_binops() -> [NsyBinOp]
+    [NsyBinAdd, NsyBinSub, NsyBinMul, NsyBinDiv, NsyBinMod, NsyBinEq, NsyBinNe,
+     NsyBinLt, NsyBinGt, NsyBinLe, NsyBinGe, NsyBinAnd, NsyBinOr, NsyBinBAnd,
+     NsyBinBOr, NsyBinBXor, NsyBinShl, NsyBinShr, NsyBinShrLogical,
+     NsyBinRange, NsyBinRangeInc]
+
+@test
+fn test_binop_text_of_every_operator() [io]
+    var spelled: [Str] = []
+    for op in all_binops()
+        list.push(spelled, nsyast.binop_text(op))
+    test.assert_eq(list.join(spelled, " "),
+                   "+ - * / % == != < > <= >= and or & | ^ << >> >>> .. ..=")
+
+@test
+fn test_binop_levels_follow_the_grammar_cascade() [io]
+    test.assert(nsyast.binop_level(NsyBinOr) < nsyast.binop_level(NsyBinAnd))
+    test.assert(nsyast.binop_level(NsyBinAnd) < nsyast.level_not())
+    test.assert(nsyast.level_not() < nsyast.binop_level(NsyBinEq))
+    test.assert(nsyast.binop_level(NsyBinEq) < nsyast.binop_level(NsyBinRange))
+    test.assert(nsyast.binop_level(NsyBinRange) < nsyast.binop_level(NsyBinBOr))
+    test.assert(nsyast.binop_level(NsyBinBOr) < nsyast.binop_level(NsyBinBXor))
+    test.assert(nsyast.binop_level(NsyBinBXor) < nsyast.binop_level(NsyBinBAnd))
+    test.assert(nsyast.binop_level(NsyBinBAnd) < nsyast.binop_level(NsyBinShl))
+    test.assert(nsyast.binop_level(NsyBinShl) < nsyast.binop_level(NsyBinAdd))
+    test.assert(nsyast.binop_level(NsyBinAdd) < nsyast.binop_level(NsyBinMul))
+    test.assert(nsyast.binop_level(NsyBinMul) < nsyast.level_unary())
+    test.assert(nsyast.level_unary() < nsyast.level_postfix())
+    test.assert(nsyast.level_pipe() < nsyast.level_null())
+    test.assert(nsyast.level_null() < nsyast.binop_level(NsyBinOr))
+
+@test
+fn test_operators_that_share_a_level() [io]
+    test.assert_eq(nsyast.binop_level(NsyBinNe), nsyast.binop_level(NsyBinEq))
+    test.assert_eq(nsyast.binop_level(NsyBinLt), nsyast.binop_level(NsyBinEq))
+    test.assert_eq(nsyast.binop_level(NsyBinGt), nsyast.binop_level(NsyBinEq))
+    test.assert_eq(nsyast.binop_level(NsyBinLe), nsyast.binop_level(NsyBinEq))
+    test.assert_eq(nsyast.binop_level(NsyBinGe), nsyast.binop_level(NsyBinEq))
+    test.assert_eq(nsyast.binop_level(NsyBinRangeInc), nsyast.binop_level(NsyBinRange))
+    test.assert_eq(nsyast.binop_level(NsyBinShr), nsyast.binop_level(NsyBinShl))
+    test.assert_eq(nsyast.binop_level(NsyBinShrLogical), nsyast.binop_level(NsyBinShl))
+    test.assert_eq(nsyast.binop_level(NsyBinSub), nsyast.binop_level(NsyBinAdd))
+    test.assert_eq(nsyast.binop_level(NsyBinDiv), nsyast.binop_level(NsyBinMul))
+    test.assert_eq(nsyast.binop_level(NsyBinMod), nsyast.binop_level(NsyBinMul))
+
+@test
+fn test_prefix_operator_spellings() [io]
+    test.assert_eq(nsyast.unop_text(NsyUnNeg), "-")
+    test.assert_eq(nsyast.unop_text(NsyUnNot), "not ")
+    test.assert_eq(nsyast.unop_text(NsyUnDeref), "*")
+    test.assert_eq(nsyast.unop_text(NsyUnBNot), "~")
+
+@test
+fn test_assignment_operator_spellings() [io]
+    let ops = [NsyAsgEq, NsyAsgAdd, NsyAsgSub, NsyAsgMul, NsyAsgDiv, NsyAsgMod,
+               NsyAsgBAnd, NsyAsgBOr, NsyAsgBXor, NsyAsgShl, NsyAsgShr, NsyAsgShrLogical]
+    var spelled: [Str] = []
+    for op in ops
+        list.push(spelled, nsyast.assign_op_text(op))
+    test.assert_eq(list.join(spelled, " "), "= += -= *= /= %= &= |= ^= <<= >>= >>>=")
+
+// ── types ───────────────────────────────────────────────────────────
+
+@test
+fn test_impl_keys_of_the_nominal_and_container_types() [io]
+    test.assert_eq(nsyast.impl_target_key(named("Point")), "Point")
+    test.assert_eq(nsyast.impl_target_key(named("geo.Point")), "Point")
+    test.assert_eq(nsyast.impl_target_key(t(NsyTyGeneric("m.Box", [named("Int")]))), "Box")
+    test.assert_eq(nsyast.impl_target_key(t(NsyTyList(named("Str")))), "list_Str")
+    test.assert_eq(nsyast.impl_target_key(t(NsyTyArray(named("u8"), int_lit(4)))), "list_u8")
+    test.assert_eq(nsyast.impl_target_key(t(NsyTyOpt(named("Int")))), "opt_Int")
+    test.assert_eq(nsyast.impl_target_key(t(NsyTyParen(named("Int")))), "Int")
+
+@test
+fn test_impl_keys_of_the_compound_types() [io]
+    test.assert_eq(nsyast.impl_target_key(t(NsyTyTuple([named("Int"), named("Str")]))), "tup2_Int_Str")
+    test.assert_eq(nsyast.impl_target_key(t(NsyTyTuple([]))), "Unit")
+    test.assert_eq(nsyast.impl_target_key(t(NsyTyWeak(named("Node")))), "weak_Node")
+    test.assert_eq(nsyast.impl_target_key(t(NsyTyDyn(named("Show")))), "dyn_Show")
+    test.assert_eq(nsyast.impl_target_key(t(NsyTyPtr(named("Int"), false))), "ptr_Int")
+    test.assert_eq(nsyast.impl_target_key(t(NsyTyPtr(named("Int"), true))), "constptr_Int")
+    test.assert_eq(nsyast.impl_target_key(t(NsyTyFn([named("Int")], named("Str"), eff([], false)))),
+                   "fn1_Int_ret_Str")
+    test.assert_eq(nsyast.impl_target_key(t(NsyTyError)), "?")
+
+@test
+fn test_impl_keys_of_the_heapless_family() [io]
+    test.assert_eq(nsyast.impl_target_key(t(NsyTyFamily("Vec", [named("u8")], int_ex(8)))), "Vec_u8")
+    test.assert_eq(nsyast.impl_target_key(t(NsyTyFamily("String", [], int_ex(8)))), "String")
+
+@test
+fn test_type_text_of_every_shape() [io]
+    test.assert_eq(nsyast.type_text(named("Int")), "Int")
+    test.assert_eq(nsyast.type_text(t(NsyTyList(named("Str")))), "[Str]")
+    test.assert_eq(nsyast.type_text(t(NsyTyArray(named("u8"), int_lit(16)))), "[u8; 16]")
+    test.assert_eq(nsyast.type_text(t(NsyTyTuple([named("Int"), named("Str")]))), "(Int, Str)")
+    test.assert_eq(nsyast.type_text(t(NsyTyOpt(named("Int")))), "?Int")
+    test.assert_eq(nsyast.type_text(t(NsyTyGeneric("Result", [named("Int"), named("Str")]))),
+                   "Result<Int, Str>")
+    test.assert_eq(nsyast.type_text(t(NsyTyWeak(named("N")))), "weak N")
+    test.assert_eq(nsyast.type_text(t(NsyTyDyn(named("S")))), "dyn S")
+    test.assert_eq(nsyast.type_text(t(NsyTyPtr(named("Int"), false))), "*Int")
+    test.assert_eq(nsyast.type_text(t(NsyTyPtr(named("Int"), true))), "*const Int")
+    test.assert_eq(nsyast.type_text(t(NsyTyParen(named("Int")))), "(Int)")
+    test.assert_eq(nsyast.type_text(t(NsyTyError)), "?")
+
+@test
+fn test_type_text_of_a_function_type_and_its_clause() [io]
+    let bare = t(NsyTyFn([named("Int")], named("Str"), eff([], false)))
+    test.assert_eq(nsyast.type_text(bare), "fn(Int) -> Str")
+    let pure = t(NsyTyFn([], named("Unit"), eff([], true)))
+    test.assert_eq(nsyast.type_text(pure), "fn() -> Unit []")
+    let io_fn = t(NsyTyFn([named("Int"), named("Int")], named("Int"), eff([NsyEffIo, NsyEffPoly("e")], true)))
+    test.assert_eq(nsyast.type_text(io_fn), "fn(Int, Int) -> Int [io, e]")
+
+@test
+fn test_type_text_of_the_heapless_family() [io]
+    test.assert_eq(nsyast.type_text(t(NsyTyFamily("Vec", [named("u8")], int_ex(8)))), "Vec[u8; 8]")
+    test.assert_eq(nsyast.type_text(t(NsyTyFamily("String", [], int_ex(32)))), "String[32]")
+    let by_name = ex(NsyExVar("CAP"))
+    test.assert_eq(nsyast.type_text(t(NsyTyFamily("Vec", [named("u8")], by_name))), "Vec[u8; _]")
+
+// ── literals ────────────────────────────────────────────────────────
+
+@test
+fn test_lit_text_of_every_literal() [io]
+    test.assert_eq(nsyast.lit_text(lit_of(NsyLitInt(255, NsyRadixHex))), "255")
+    test.assert_eq(nsyast.lit_text(lit_of(NsyLitIntMin)), "9223372036854775808")
+    test.assert_eq(nsyast.lit_text(lit_of(NsyLitFloat(1.5))), "1.5")
+    test.assert_eq(nsyast.lit_text(lit_of(NsyLitStr("hi", NsyStrPlain))), "\"hi\"")
+    test.assert_eq(nsyast.lit_text(lit_of(NsyLitChar(97))), "97")
+    test.assert_eq(nsyast.lit_text(lit_of(NsyLitBool(true))), "true")
+    test.assert_eq(nsyast.lit_text(lit_of(NsyLitBool(false))), "false")
+    test.assert_eq(nsyast.lit_text(lit_of(NsyLitNull)), "null")
+    test.assert_eq(nsyast.lit_text(lit_of(NsyLitUnit)), "()")
+
+// ── annotations ─────────────────────────────────────────────────────
+
+@test
+fn test_find_annot_answers_the_first_of_that_name() [io]
+    let xs = [annot("test"), annot("inline")]
+    match nsyast.find_annot(xs, "inline")
+        Some(a) => test.assert_eq(a.name, "inline")
+        None    => test.fail("not found")
+    test.assert(nsyast.find_annot(xs, "pure") == None)
+    test.assert(nsyast.find_annot([], "test") == None)
+
+@test
+fn test_endian_of_the_annotations() [io]
+    test.assert(nsyast.endian_of([]) == NsyEndNone)
+    test.assert(nsyast.endian_of([annot("be")]) == NsyEndBig)
+    test.assert(nsyast.endian_of([annot("big_endian")]) == NsyEndBig)
+    test.assert(nsyast.endian_of([annot("le")]) == NsyEndLittle)
+    test.assert(nsyast.endian_of([annot("little_endian")]) == NsyEndLittle)
+    test.assert(nsyast.endian_of([annot("be"), annot("le")]) == NsyEndLittle)
+    test.assert(nsyast.endian_of([annot("default")]) == NsyEndNone)
+
+// ── the declaration accessors ───────────────────────────────────────
+
+fn mk_fn(name: Str) -> NsyFn
+    NsyFn { annots: [annot("a1")], is_pub: true, is_async: false, is_const: false,
+            name: name, tparams: [], params: [], ret: None, ret_readonly: false,
+            effects: eff([], false), has_body: true, body: [], span: sp() }
+
+fn mk_reg(name: Str) -> NsyRegister
+    NsyRegister { name: name, addr: int_lit(0), width: 32, fields: [], count: None,
+                  stride: None, span: sp() }
+
+fn mk_map(name: Str) -> NsyMemoryMap
+    NsyMemoryMap { name: name, items: [], span: sp() }
+
+fn mk_stmt(kind: NsyStmtKind) -> NsyStmt
+    NsyStmt { kind: kind, span: sp() }
+
+fn decl_of_every_kind() -> [NsyDecl]
+    let a = [annot("a1")]
+    var out: [NsyDecl] = []
+    list.push(out, dc(NsyDcFn(mk_fn("n_fn"))))
+    list.push(out,
+        dc(NsyDcStruct(NsyStruct { annots: a, is_pub: true, name: "n_struct", tparams: [], fields: [], span: sp() })))
+    list.push(out,
+        dc(NsyDcEnum(NsyEnum { annots: a, is_pub: true, name: "n_enum", tparams: [], variants: [], span: sp() })))
+    list.push(out, dc(NsyDcErrorKind(NsyErrorKind { name: "n_error_kind", variants: [], span: sp() })))
+    list.push(out,
+        dc(NsyDcStateMachine(NsyStateMachine { name: "n_state_machine", states: [], events: [], transitions: [], span: sp() })))
+    list.push(out, dc(NsyDcRegister(mk_reg("n_register"))))
+    list.push(out,
+        dc(NsyDcPeripheral(NsyPeripheral { name: "n_peripheral", base: int_lit(0), registers: [], span: sp() })))
+    list.push(out,
+        dc(NsyDcPeripheralType(NsyPeripheralType { is_pub: true, name: "n_peripheral_type", registers: [], span: sp() })))
+    list.push(out, dc(NsyDcMemoryMap(mk_map("n_memory_map"))))
+    list.push(out,
+        dc(NsyDcVectorTable(NsyVectorTable { arch: "n_vector_table", addr: None, slots: [], irqs: NsyIrqNone, span: sp() })))
+    list.push(out, dc(NsyDcBsp(NsyBsp { name: "n_bsp", members: [], span: sp() })))
+    list.push(out, dc(NsyDcTrait(NsyTrait { annots: a,
+        is_pub: true,
+        name: "n_trait",
+        tparams: [],
+        effect_params: [],
+        bounds: [],
+        assoc_types: [],
+        members: [],
+        span: sp() })))
+    list.push(out, dc(NsyDcImpl(NsyImpl { trait_name: "Show",
+        trait_args: [],
+        effects: eff([], false),
+        target: named("Point"),
+        assoc_types: [],
+        fns: [],
+        pass_body: false,
+        span: sp() })))
+    list.push(out, dc(NsyDcUse(NsyUse { path: ["std", "str"],
+        names: None,
+        bind_as: None,
+        glob: false,
+        is_pub: true,
+        span: sp() })))
+    list.push(out,
+        dc(NsyDcPrompt(NsyPrompt { name: "n_prompt", params: [], body: "", base: None, items: [], span: sp() })))
+    list.push(out,
+        dc(NsyDcAlias(NsyAlias { annots: a, is_pub: true, name: "n_alias", tparams: [], ty: named("Int"), span: sp() })))
+    list.push(out, dc(NsyDcFrame(NsyFrame { name: "n_frame", layers: [], span: sp() })))
+    list.push(out,
+        dc(NsyDcConst(NsyConst { is_pub: true, name: "n_const", ty: None, value: int_ex(1), span: sp() })))
+    list.push(out,
+        dc(NsyDcStatic(NsyStatic { is_pub: true, name: "n_static", size: int_lit(4), addr: None, span: sp() })))
+    list.push(out, dc(NsyDcWhen(int_ex(1))))
+    list.push(out, dc(NsyDcStmt(mk_stmt(NsyStPass))))
+    list.push(out, dc(NsyDcError))
+    out
+
+@test
+fn test_kind_words_of_every_declaration() [io]
+    var words: [Str] = []
+    for d in decl_of_every_kind()
+        list.push(words, nsyast.decl_kind_name(d))
+    test.assert_eq(list.join(words, " "),
+                   "fn struct enum error_kind state_machine register peripheral peripheral_type memory_map vector_table bsp trait impl use prompt alias frame const static when stmt error")
+
+@test
+fn test_names_of_every_declaration() [io]
+    var names: [Str] = []
+    for d in decl_of_every_kind()
+        list.push(names, nsyast.decl_name(d))
+    test.assert_eq(list.join(names, "|"),
+                   "n_fn|n_struct|n_enum|n_error_kind|n_state_machine|n_register|n_peripheral|n_peripheral_type|n_memory_map|n_vector_table|n_bsp|n_trait|Point||n_prompt|n_alias|n_frame|n_const|n_static|||")
+
+@test
+fn test_a_script_binding_names_what_it_binds() [io]
+    let l = dc(NsyDcStmt(mk_stmt(NsyStLet("x", false, None, int_ex(1)))))
+    let v = dc(NsyDcStmt(mk_stmt(NsyStVar("y", None, int_ex(1)))))
+    test.assert_eq(nsyast.decl_name(l), "x")
+    test.assert_eq(nsyast.decl_name(v), "y")
+
+@test
+fn test_which_declarations_are_pub() [io]
+    var flags: [Str] = []
+    for d in decl_of_every_kind()
+        if nsyast.decl_is_pub(d)
+            list.push(flags, nsyast.decl_kind_name(d))
+    test.assert_eq(list.join(flags, " "),
+                   "fn struct enum peripheral_type trait use alias const static")
+
+@test
+fn test_annotations_of_the_declarations_that_take_them() [io]
+    var counts: [Str] = []
+    for d in decl_of_every_kind()
+        let n = list.len(nsyast.decl_annots(d))
+        if n > 0
+            list.push(counts, nsyast.decl_kind_name(d))
+    test.assert_eq(list.join(counts, " "), "fn struct enum trait alias")
+
+@test
+fn test_the_span_of_a_declaration() [io]
+    let d = dc(NsyDcError)
+    test.assert_eq(nsyast.decl_span(d).start, 3)
+    test.assert_eq(nsyast.decl_span(d).stop, 9)

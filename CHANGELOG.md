@@ -47,6 +47,65 @@ release carries no `todo()` body.
 - A `\n` that ends a line is where its NEWLINE token sits, also in a
   `\r\n` ending.
 
+### The syntax tree (`nsyast`)
+
+`nsyast` is implemented: the tree types, the effect words, the operator
+tables and levels, the key an impl is filed under, the text of a type, and
+the accessors that answer one fact about any declaration. The planned
+interface was audited against `SPEC.md` and `compiler/lib/parser.mly`, and
+changed where the grammar says more than it did. The tree records the
+program as it was written; the compiler's own tree is lowered, and a
+formatter cannot work from a lowered one.
+
+Changed, breaking against the planned interface:
+
+- `NsyAssignOp` has the seven compound forms the planned one lacked:
+  `NsyAsgMod`, `NsyAsgBAnd`, `NsyAsgBOr`, `NsyAsgBXor`, `NsyAsgShl`,
+  `NsyAsgShr` and `NsyAsgShrLogical`.
+- `NsyTyResult` is gone. The grammar has no `Result` type of its own, so
+  `Result<T, E>` is `NsyTyGeneric`. `NsyTyFamily` is new, for the heapless
+  `Vec[T; N]`, `Deque[T; N]`, `String[N]` and `Map[K, V; N]`, whose capacity
+  is an expression. `NsyTyParen` keeps `(T)`, because `-> (fn() -> Unit)
+  [mutate]` and `-> fn() -> Unit [mutate]` bind the clause differently.
+- `NsyLitChar` is new. `NsyPaLit` and `NsyPaRange` carry the sign of a
+  negative literal. `NsyPaEnum` says whether the source wrote parentheses.
+  `NsyPaCons.rest` is `""` for `...` and `"_"` for `..._`.
+- `NsyExTernary` is the one-line `if c then a else b`, apart from `NsyExIf`.
+  `NsyIf` is a condition (`NsyCondition`: an expression, or `let`/`var`
+  binding a pattern) and a list of `NsyBranch`, each an `elif`, an `else if`
+  or the final `else`. `NsyExParen`, `NsyExSplice` (`...e` in a list) are new.
+  `NsyCallArg.is_var` is the call-site `var`. `NsyLambda.params` are names
+  and `parens` says whether they were parenthesised. `NsyExInterp` carries
+  the string form, and each part its span.
+- `NsyStLet` says `let mut`. `NsyStLetTuple` and `NsyStLetElse` are new,
+  `NsyStFor` carries the optional type of `for x: T in xs`, `NsyStWrapping`
+  is new, and a match arm's body can be one statement (`NsyAbStmt`).
+  `NsyAsmBlock` is rebuilt around the grammar's two forms: a template, the
+  `inline` flag, and a list of `input`, `output` and `clobber` items.
+- `NsyDcPeripheralType` and `NsyDcWhen` (`@when(cond)` on its own line) are
+  new. Declarations the grammar does not let take annotations or `pub` no
+  longer have those fields: `NsyErrorKind`, `NsyStateMachine`, `NsyRegister`,
+  `NsyPeripheral`, `NsyPeripheralType` (which keeps `is_pub`), `NsyImpl`,
+  `NsyPrompt`, `NsyConst` and `NsyStatic` (which keep `is_pub`).
+- `NsyFn` has `has_body` (the body-less `@ffi` form) and `ret_readonly`.
+  `NsyTypeParam.bounds` is a list of `NsyBound`, each with its own
+  `binds_effect`; the planned shape allowed one effect binding for all of a
+  parameter's bounds. `NsyParam` has a mode (`NsyPmPlain`, `NsyPmMut`,
+  `NsyPmVar`) and a type that is `None` for `self`.
+- `NsyField.endian` is gone; `nsyast.endian_of` reads it from the member's
+  annotations. `NsyRegField.offset` is `None` when the source wrote no `@`.
+  `NsyMemoryMap` is a list of `NsyMapItem`, in source order, with `NsySize`
+  for a size and its unit. `NsyBsp` members are `text`, `number`, `irq`,
+  `block`, `memory_map` and `peripheral` members, and a `board` or `devices`
+  block is a list of word lines. `NsyUse.names` carry renames, `NsyPrompt` has
+  items (`append "…"` and `name = expr`), `NsyFrame` has `NsyFrameLayer`, and
+  `NsyImpl` says whether its body is the single line `pass`.
+- The levels `binop_level` answers are even numbers, so that `not` fits
+  between `and` and the comparisons: `level_pipe`, `level_null`,
+  `level_not`, `level_unary` and `level_postfix` are new beside it.
+  `decl_annots` answers a `readonly` list. `nsyast.lit_text` is new.
+  `type_text` shows a heapless capacity that is not an integer literal as `_`.
+
 ### Known
 
 - `Vec[`, `Deque[`, `String[` and `Map[` are an identifier and a bracket
