@@ -1,0 +1,382 @@
+// nsyeffect_tests.nv — the effect row every function carries.
+//
+// Rows are computed over a resolution, so each test parses a small file,
+// resolves it against a table it builds by hand (the way a caller fills the
+// standard library's rows), and reads the rows. The label algebra is tested
+// on values. The parser suite's fixtures are run through whole for the
+// invariants every answer has.
+//
+//   novo test tests/nsyeffect_tests.nv
+
+use std.str
+use std.list
+use std.fs
+use std.test
+use nsytoken
+use nsyast
+use nsyparse
+use nsycheck
+use nsyeffect
+
+fn read_fixture(name: Str) -> Str
+    fs.read("tests/fixtures/" + name + ".src") ?? ""
+
+// The standard library as a caller would hand it in: a few functions with
+// the effects the registry records for them.
+fn std_table() -> NsySigTable
+    nsycheck.table_from([nsycheck.symbol_with_effects("now", "time", [NsyEffTime]),
+                         nsycheck.symbol_with_effects("read", "fs", [NsyEffFs]),
+                         nsycheck.symbol_with_effects("get", "http.client", [NsyEffNet, NsyEffIo]),
+                         nsycheck.symbol_with_effects("len", "list", [])],
+                         [])
+
+fn rows_with(text: Str, table: NsySigTable) -> NsyRows
+    let src = nsytoken.source(text)
+    let tree = nsyparse.parse(src).tree
+    nsyeffect.rows_of(src, tree, nsycheck.resolve(src, tree, table))
+
+fn rows(text: Str) -> NsyRows
+    rows_with(text, std_table())
+
+fn row(text: Str, name: Str) -> NsyRow
+    let rs = rows(text)
+    match nsyeffect.row_of(rs, "", name)
+        Some(r) => r
+        None    =>
+            test.fail("no row for '${name}'")
+            rs.rows[0]
+
+fn has_fault(rs: NsyRows, kind: NsyEffKind) -> Bool
+    for f in rs.faults
+        if f.kind == kind
+            return true
+    false
+
+fn fault_count(rs: NsyRows, kind: NsyEffKind) -> Int
+    var n = 0
+    for f in rs.faults
+        if f.kind == kind
+            n = n + 1
+    n
+
+// ── the label algebra ───────────────────────────────────────────────
+
+@test
+fn test_the_label_algebra_compares_polymorphic_names() [io]
+    // A union that compared variants structurally would fold two
+    // different bound parameters into one.
+    let a = [NsyEffIo, NsyEffPoly("e")]
+    let b = [NsyEffPoly("f")]
+    test.assert_eq(list.len(nsyeffect.union(a, b)), 3)
+    test.assert(nsyeffect.holds(a, NsyEffPoly("e")))
+    test.assert(not nsyeffect.holds(a, NsyEffPoly("f")))
+
+@test
+fn test_a_union_has_each_label_once_in_the_printed_order() [io]
+    let u = nsyeffect.union([NsyEffTime, NsyEffIo], [NsyEffNet, NsyEffIo, NsyEffFs])
+    test.assert_eq(nsyeffect.row_text(u), "[fs, io, net, time]")
+    test.assert_eq(nsyeffect.row_text(nsyeffect.union([], [])), "[]")
+
+@test
+fn test_difference_and_subset() [io]
+    test.assert_eq(list.len(nsyeffect.difference([NsyEffIo, NsyEffFs], [NsyEffIo])), 1)
+    test.assert_eq(list.len(nsyeffect.difference([], [NsyEffIo])), 0)
+    test.assert(nsyeffect.within([NsyEffIo], [NsyEffIo, NsyEffFs]))
+    test.assert(not nsyeffect.within([NsyEffIo, NsyEffNet], [NsyEffIo]))
+    test.assert(nsyeffect.within([], []))
+
+@test
+fn test_a_row_renders_the_way_source_writes_it() [io]
+    test.assert_eq(nsyeffect.row_text([]), "[]")
+    test.assert_eq(nsyeffect.row_text([NsyEffIo]), "[io]")
+    test.assert_eq(nsyeffect.row_text([NsyEffIo, NsyEffFs]), "[io, fs]")
+
+@test
+fn test_every_effect_word_round_trips() [io]
+    for w in ["io", "net", "ai", "hw", "fs", "ffi", "time", "rand",
+              "mutate", "mcp", "ipc", "async", "expect_invariant"]
+        test.case(w)
+        match nsyast.effect_of(w)
+            Some(l) => test.assert_eq(nsyast.effect_text(l), w)
+            None    => test.fail("'${w}' is an effect label and was not recognised")
+
+// ── rows ────────────────────────────────────────────────────────────
+
+@test
+fn test_a_row_carries_the_claim_and_the_measurement() [io]
+    let r = row("fn pure_one() -> Int\n    1\n", "pure_one")
+    test.assert(not r.declared.written)
+    test.assert_eq(list.len(r.inferred), 0)
+    test.assert(not r.is_boundary)
+    test.assert(not r.is_async)
+
+@test
+fn test_print_costs_io_and_the_cost_travels_to_callers() [io]
+    let text = "fn shout(s: Str)\n    println(s)\n\nfn wrap(s: Str)\n    shout(s)\n\nfn top(s: Str)\n    wrap(s)\n"
+    test.assert_eq(nsyeffect.row_text(row(text, "shout").inferred), "[io]")
+    test.assert_eq(nsyeffect.row_text(row(text, "wrap").inferred), "[io]")
+    test.assert_eq(nsyeffect.row_text(row(text, "top").inferred), "[io]")
+
+@test
+fn test_a_user_function_named_println_is_not_the_builtin() [io]
+    let text = "fn println(s: Str)\n    pass\n\nfn f()\n    println(\"x\")\n"
+    test.assert_eq(list.len(row(text, "f").inferred), 0)
+
+@test
+fn test_recursion_reaches_a_fixed_point() [io]
+    let text = "fn even(n: Int) -> Bool\n    if n == 0\n        return true\n    odd(n - 1)\n\nfn odd(n: Int) -> Bool\n    if n == 0\n        println(\"zero\")\n        return false\n    even(n - 1)\n"
+    test.assert_eq(nsyeffect.row_text(row(text, "even").inferred), "[io]")
+    test.assert_eq(nsyeffect.row_text(row(text, "odd").inferred), "[io]")
+
+@test
+fn test_a_call_into_the_table_costs_what_the_table_says() [io]
+    let text = "use std.time\nuse std.http.client\n\nfn f() -> Float\n    time.now()\n\nfn g()\n    let _ = client.get(\"u\")\n\nfn h(xs: [Int]) -> Int\n    list.len(xs)\n\nfn k()\n    let _ = unknown.thing()\n"
+    test.assert_eq(nsyeffect.row_text(row(text, "f").inferred), "[time]")
+    test.assert_eq(nsyeffect.row_text(row(text, "g").inferred), "[io, net]")
+    test.assert_eq(nsyeffect.row_text(row(text, "h").inferred), "[]")
+    test.assert_eq(nsyeffect.row_text(row(text, "k").inferred), "[]")
+
+@test
+fn test_a_function_from_use_names_costs_the_same() [io]
+    let text = "use std.fs.{read}\n\nfn f(p: Str)\n    let _ = read(p)\n"
+    test.assert_eq(nsyeffect.row_text(row(text, "f").inferred), "[fs]")
+
+@test
+fn test_a_method_call_costs_the_methods_of_that_name_and_arity() [io]
+    let text = "struct A\n    n: Int\n\nstruct B\n    n: Int\n\nimpl A\n    fn go(self) -> Int\n        println(\"a\")\n        1\n\nimpl B\n    fn go(self, k: Int) -> Int\n        k\n\nfn f(a: A)\n    let _ = a.go()\n\nfn g(b: B)\n    let _ = b.go(1)\n\nfn h(a: A)\n    let _ = a?.go()\n"
+    test.assert_eq(nsyeffect.row_text(row(text, "f").inferred), "[io]")
+    test.assert_eq(nsyeffect.row_text(row(text, "g").inferred), "[]")
+    test.assert_eq(nsyeffect.row_text(row(text, "h").inferred), "[io]")
+
+@test
+fn test_a_trait_signature_is_charged_to_a_call_through_it() [io]
+    let text = "trait Speak\n    fn say(self) [io]\n    fn mute(self) -> Int\n        1\n\nfn f(s: Int)\n    s.say()\n    let _ = s.mute()\n"
+    test.assert_eq(nsyeffect.row_text(row(text, "f").inferred), "[io]")
+
+@test
+fn test_a_function_typed_field_or_parameter_costs_its_type() [io]
+    let text = "struct Route\n    handler: fn(Int) -> Int [io]\n    pure: fn(Int) -> Int\n\nfn dispatch(r: Route, q: Int) -> Int\n    r.handler(q)\n\nfn run(cb: fn() -> Int [net], g: (fn() -> Int [time])) -> Int\n    let a = cb()\n    let b = g()\n    a + b\n"
+    test.assert_eq(nsyeffect.row_text(row(text, "dispatch").inferred), "[io]")
+    test.assert_eq(nsyeffect.row_text(row(text, "run").inferred), "[net, time]")
+
+@test
+fn test_a_lambda_is_charged_where_it_is_written() [io]
+    let text = "fn f(xs: [Int])\n    let g = x => println(\"\${x}\")\n    let _ = g\n"
+    test.assert_eq(nsyeffect.row_text(row(text, "f").inferred), "[io]")
+
+@test
+fn test_naming_a_function_as_a_value_costs_what_calling_it_would() [io]
+    let text = "fn worker()\n    println(\"w\")\n\nfn start()\n    let w = worker\n    let _ = w\n"
+    test.assert_eq(nsyeffect.row_text(row(text, "start").inferred), "[io]")
+
+@test
+fn test_a_module_variable_costs_mutate_and_a_local_of_that_name_does_not() [io]
+    let text = "var counter = 0\n\nfn bump()\n    counter = counter + 1\n\nfn shadow()\n    var counter = 1\n    counter = 2\n"
+    test.assert_eq(nsyeffect.row_text(row(text, "bump").inferred), "[mutate]")
+    test.assert_eq(nsyeffect.row_text(row(text, "shadow").inferred), "[]")
+
+@test
+fn test_await_and_async_fn() [io]
+    let text = "async fn leaf() -> Int\n    1\n\nasync fn mid() -> Int\n    await leaf()\n\nfn drive() -> Int [async]\n    await mid()\n\nfn plain() -> Int\n    leaf2()\n\nasync fn leaf2() -> Int\n    1\n"
+    test.assert_eq(nsyeffect.row_text(row(text, "leaf").inferred), "[async]")
+    test.assert(row(text, "leaf").is_async)
+    test.assert_eq(nsyeffect.row_text(row(text, "mid").inferred), "[async]")
+    test.assert_eq(nsyeffect.row_text(row(text, "drive").inferred), "[async]")
+    test.case("a caller of an async fn is charged at its own await, not for the call")
+    test.assert_eq(nsyeffect.row_text(row(text, "plain").inferred), "[]")
+
+@test
+fn test_register_accessors_cost_hw() [io]
+    let text = "register CTRL at 0x40 : u32\n    on : 1\n\nfn f()\n    ctrl_write(1)\n\nfn g()\n    state_machine_step(1)\n"
+    test.assert_eq(nsyeffect.row_text(row(text, "f").inferred), "[hw]")
+
+@test
+fn test_peripheral_registers_cost_hw_too() [io]
+    let text = "peripheral UART at 0x4000\n    register DATA at 0x0 : u32\n        v : 8\n\nperipheral_type Dev\n    register CFG at 0x0 : u32\n        w : 1\n\nfn f()\n    data_write(1)\n    cfg_write(2)\n"
+    test.assert_eq(nsyeffect.row_text(row(text, "f").inferred), "[hw]")
+
+// ── discharge ───────────────────────────────────────────────────────
+
+@test
+fn test_a_discharge_erases_what_it_names() [io]
+    let text = "fn f() -> Float\n    var t = 0.0\n    unsafe_discharge [time]\n        t = time.now()\n    t\n\nfn g()\n    unsafe_discharge [time]\n        println(\"x\")\n"
+    let rs = rows(text)
+    test.assert_eq(nsyeffect.row_text(row(text, "f").inferred), "[]")
+    test.case("an effect not in the list still propagates, and a label never performed is reported")
+    test.assert_eq(nsyeffect.row_text(row(text, "g").inferred), "[io]")
+    test.assert_eq(fault_count(rs, NsyEfIdleDischarge), 1)
+
+@test
+fn test_discharges_are_listed_and_not_judged() [io]
+    let src = nsytoken.source("fn f()\n    unsafe_discharge [time, fs]\n        pass\n    pass\n")
+    let ds = nsyeffect.discharges(src, nsyparse.parse(src).tree)
+    test.assert_eq(list.len(ds), 1)
+    test.assert_eq(list.len(ds[0].labels), 2)
+    let none = nsytoken.source("fn f()\n    pass\n")
+    test.assert_eq(list.len(nsyeffect.discharges(none, nsyparse.parse(none).tree)), 0)
+
+// ── faults ──────────────────────────────────────────────────────────
+
+@test
+fn test_a_clause_narrower_than_the_body_is_undeclared() [io]
+    let rs = rows("fn f()  []\n    println(\"x\")\n\nfn g() [io]\n    println(\"x\")\n\nfn h() [fs]\n    println(\"x\")\n")
+    test.assert_eq(fault_count(rs, NsyEfUndeclared), 2)
+    test.assert_eq(nsyeffect.fault_message(rs.faults[0]),
+        "function 'f' performs [io] that its effect clause does not declare")
+
+@test
+fn test_a_clause_wider_than_the_body_is_over_declared() [io]
+    let rs = rows("fn f() [io, fs]\n    println(\"x\")\n\nfn g<S: Read[e]>(s: S) [e]\n    pass\n")
+    test.assert_eq(fault_count(rs, NsyEfOverDeclared), 1)
+    test.case("a polymorphic name the body cannot charge is not reported")
+    test.assert_eq(rs.faults[0].name, "f")
+
+@test
+fn test_a_boundary_writes_a_clause_and_an_interior_function_need_not() [io]
+    let text = "pub fn api() \n    println(\"x\")\n\nfn inner()\n    println(\"x\")\n\npub fn quiet() -> Int\n    1\n\nfn main()\n    println(\"x\")\n"
+    let rs = rows(text)
+    test.assert_eq(fault_count(rs, NsyEfMissingClause), 2)
+    test.assert(row(text, "api").is_boundary)
+    test.assert(row(text, "api").is_pub)
+    test.assert(not row(text, "inner").is_boundary)
+    test.assert(row(text, "main").is_boundary)
+    test.assert_eq(nsyeffect.fault_message(rs.faults[0]), "exported function 'api' needs its effect row: [io]")
+
+@test
+fn test_methods_are_boundaries_by_the_type_or_trait_they_belong_to() [io]
+    let text = "pub struct P\n    x: Int\n\nstruct Q\n    x: Int\n\npub trait T\n    fn t(self) [io]\n\nimpl P\n    fn m(self)\n        println(\"p\")\n\nimpl Q\n    fn m(self)\n        println(\"q\")\n\nimpl T for Q\n    fn t(self) [io]\n        println(\"t\")\n"
+    let rs = rows(text)
+    test.assert_eq(fault_count(rs, NsyEfMissingClause), 1)
+    test.assert_eq(rs.faults[0].name, "m")
+
+@test
+fn test_a_boundary_async_fn_without_a_clause_is_not_refused_for_async() [io]
+    let rs = rows("pub async fn a() -> Int\n    1\n")
+    test.assert_eq(fault_count(rs, NsyEfMissingClause), 0)
+
+@test
+fn test_a_test_function_is_exempt() [io]
+    let rs = rows("@test\nfn t() []\n    println(\"x\")\n")
+    test.assert_eq(list.len(rs.faults), 0)
+
+@test
+fn test_an_ffi_declaration_must_write_ffi() [io]
+    let rs = rows("@ffi\nfn a(x: Int) -> Int\n\n@ffi\nfn b(x: Int) -> Int [ffi]\n\n@ffi\nfn c(x: Int) -> Int [io]\n")
+    test.assert_eq(fault_count(rs, NsyEfFfiNoClause), 2)
+    test.assert_eq(nsyeffect.fault_message(rs.faults[0]), "@ffi declaration 'a' must declare [ffi]")
+
+@test
+fn test_an_effect_parameter_needs_a_supply_and_only_one() [io]
+    let text = "trait Read[e]\n    fn read(self) -> Int [e]\n\ntrait Two[a, b]\n    fn x(self) [a]\n\nstruct F\n    n: Int\n\nimpl Read for F\n    fn read(self) -> Int\n        1\n\nimpl Read[io] for F\n    fn read(self) -> Int [io]\n        println(\"x\")\n        1\n"
+    let rs = rows(text)
+    test.assert_eq(fault_count(rs, NsyEfImplNoSupply), 1)
+    test.assert_eq(fault_count(rs, NsyEfMultipleParams), 1)
+
+@test
+fn test_a_call_through_a_bound_effect_parameter_costs_that_parameter() [io]
+    let text = "trait Read[e]\n    fn read(self) -> Int [e]\n\nfn count<S: Read[e]>(s: S) -> Int [e]\n    s.read()\n\nfn plain<S>(s: S) -> Int\n    s.other()\n\nfn untyped(x: Int) -> Int\n    x.read()\n"
+    let r = row(text, "count")
+    test.assert_eq(nsyeffect.row_text(r.inferred), "[e]")
+    test.assert_eq(list.len(r.polymorphic), 1)
+    test.assert_eq(r.polymorphic[0], "e")
+    test.assert_eq(list.len(row(text, "plain").inferred), 0)
+    test.assert_eq(list.len(row(text, "untyped").inferred), 0)
+
+// ── budgets and positions ───────────────────────────────────────────
+
+@test
+fn test_the_budget_is_the_callers_argument() [io]
+    let rs = rows("pub fn shout() [io]\n    println(\"x\")\n\nfn inner() [io]\n    println(\"y\")\n")
+    test.assert_eq(list.len(nsyeffect.check_budget(rs, [], true)), 1)
+    test.assert_eq(list.len(nsyeffect.check_budget(rs, [], false)), 2)
+    test.assert_eq(list.len(nsyeffect.check_budget(rs, [NsyEffIo], true)), 0)
+    test.assert(nsyeffect.check_budget(rs, [], true)[0].kind == NsyEfOverBudget)
+    test.assert_eq(nsyeffect.fault_message(nsyeffect.check_budget(rs, [], true)[0]),
+        "function 'shout' performs [io], which the budget does not admit")
+
+@test
+fn test_the_row_under_the_cursor() [io]
+    let text = "fn shout() [io]\n    println(\"x\")\n\nfn other()\n    pass\n"
+    let rs = rows(text)
+    match nsyeffect.row_at(rs, 20)
+        Some(r) => test.assert_eq(r.name, "shout")
+        None    => test.fail("an offset inside the body had no row")
+    match nsyeffect.row_at(rs, 10000)
+        Some(r) => test.fail("a row past the end")
+        None    => test.assert(true)
+    match nsyeffect.row_of(rs, "elsewhere", "shout")
+        Some(r) => test.fail("a row in another module")
+        None    => test.assert(true)
+
+@test
+fn test_every_fault_kind_has_a_message() [io]
+    let sp = NsySpan { start: 0, stop: 0 }
+    for k in [NsyEfUndeclared, NsyEfMissingClause, NsyEfOverDeclared, NsyEfFfiNoClause, NsyEfImplNoSupply,
+              NsyEfMultipleParams, NsyEfIdleDischarge, NsyEfOverBudget]
+        let f = NsyEffFault { kind: k, name: "n", labels: [NsyEffIo], span: sp }
+        test.assert(str.len(nsyeffect.fault_message(f)) > 0)
+
+@test
+fn test_every_fixture_has_rows_in_source_order_and_a_stable_answer() [fs, io]
+    for name in ["exprs",
+    "stmts",
+    "decls",
+    "embedded",
+    "when",
+    "family",
+    "script",
+    "lax",
+    "faults_stmts",
+    "faults_decls"]
+        test.case(name)
+        let text = read_fixture(name)
+        let src = nsytoken.source(text)
+        let tree = nsyparse.parse(src).tree
+        let res = nsycheck.resolve(src, tree, std_table())
+        let a = nsyeffect.rows_of(src, tree, res)
+        let b = nsyeffect.rows_of(src, tree, res)
+        test.assert_eq(list.len(a.rows), list.len(b.rows))
+        var last = -1
+        for r in a.rows
+            test.assert(r.span.start >= last)
+            last = r.span.start
+
+@test
+fn test_a_callee_that_wrote_its_clause_is_charged_the_clause() [io]
+    let text = "fn quiet() [io]\n    pass\n\nfn caller()\n    quiet()\n\nasync fn a() [async, io]\n    pass\n\nfn drive()\n    a()\n"
+    test.assert_eq(nsyeffect.row_text(row(text, "caller").inferred), "[io]")
+    test.assert_eq(nsyeffect.row_text(row(text, "drive").inferred), "[async, io]")
+
+@test
+fn test_a_call_that_names_no_function_costs_nothing() [io]
+    let text = "enum Shape\n    Circle(r: Int)\n\nstate_machine Door\n    states\n        Closed\n    events\n        Push\n    transitions\n        Closed + Push => Closed\n\nfn f(xs: [Int], g: Int)\n    let _ = Some(1)\n    let _ = Circle(2)\n    let _ = door_step(Closed, Push)\n    let _ = nosuch(1)\n    let _ = xs[0](1)\n    let _ = g(1)\n    let h = 1\n    let _ = h(2)\n    fn inner() [io]\n        println(\"x\")\n    inner()\n"
+    test.case("the only cost is the nested function's own clause")
+    test.assert_eq(nsyeffect.row_text(row(text, "f").inferred), "[io]")
+
+@test
+fn test_a_method_call_beside_a_function_typed_field_still_finds_its_method() [io]
+    let text = "struct R\n    handler: fn(Int) -> Int [io]\n\nimpl R\n    fn go(self) -> Int\n        println(\"x\")\n        1\n\nfn f(r: R)\n    let _ = r.go()\n"
+    test.assert_eq(nsyeffect.row_text(row(text, "f").inferred), "[io]")
+
+@test
+fn test_a_method_of_another_module_costs_what_its_impl_says() [io]
+    let other = nsytoken.source("pub struct Remote\n    n: Int\n\nimpl Remote\n    fn fetch(self, k: Int) -> Int [net]\n        k\n")
+    let t = nsycheck.table_merge(std_table(), nsycheck.table_of_tree(other, nsyparse.parse(other).tree, "remote"))
+    let rs = rows_with("fn f(r: Int)\n    let _ = r.fetch(1)\n    let _ = r.fetch()\n", t)
+    test.assert_eq(nsyeffect.row_text(rs.rows[0].inferred), "[net]")
+
+@test
+fn test_a_pipe_charges_the_function_it_calls() [io]
+    let text = "fn side(a: Int, b: Int) -> Int\n    println(\"x\")\n    a\n\nfn one(a: Int) -> Int\n    println(\"y\")\n    a\n\nfn f()\n    let _ = 1 |> side(2)\n\nfn g()\n    let _ = 1 |> one\n"
+    test.assert_eq(nsyeffect.row_text(row(text, "f").inferred), "[io]")
+    test.assert_eq(nsyeffect.row_text(row(text, "g").inferred), "[io]")
+
+@test
+fn test_a_receiver_of_unknown_type_is_charged_no_parameter() [io]
+    let text = "trait Read[e]\n    fn read(self) -> Int [e]\n\nfn a<S: Read[e]>(s: S, k: [Int]) -> Int [e]\n    let v = 1\n    let _ = v.read()\n    let _ = k.read()\n    let _ = nosuch.read()\n    s.read()\n"
+    test.assert_eq(nsyeffect.row_text(row(text, "a").inferred), "[e]")
+
+@test
+fn test_a_bound_that_binds_no_effect_parameter_costs_nothing() [io]
+    let text = "trait Shown\n    fn show(self) -> Str\n\nfn p<S: Shown>(s: S) -> Str\n    s.show()\n"
+    test.assert_eq(list.len(row(text, "p").inferred), 0)

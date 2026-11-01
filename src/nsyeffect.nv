@@ -1,0 +1,734 @@
+// nsyeffect.nv — the effect row every function carries.
+//
+// THE SAME TABLE, FOR THE SAME REASON.  `rows_of` takes the resolution
+// `nsycheck.resolve` made, and the signature table inside it, and adds
+// nothing of its own. An effect row is a property of a CALL GRAPH, and the
+// call graph runs through the standard library, the project's other
+// modules and every dependency. A standard library function that gains
+// `[time]` in a patch release changes the row of everything that calls it,
+// and a package with the old row baked in would report a clean file as
+// over-budget with no way for anyone to correct it. The rows of the library
+// are the caller's, in the `effects` of the symbols it put in the table.
+//
+// WHY A SEPARATE MODULE FROM `nsycheck`.  An editor that wants
+// go-to-definition does not want to pay for a whole-program effect
+// closure, and a lint that reports undeclared effects does not want the
+// resolution faults. The effect pass takes the resolution as input, so a
+// caller that wants both computes the resolution once.
+//
+// WHAT THE ROW IS.  SPEC § 5.2 charges a function the union of what it
+// performs directly and what everything it calls performs. That union is
+// a fixed point over the call graph, because recursion exists, which is
+// why `rows_of` answers a whole file's rows at once rather than a
+// function's row on demand.
+//
+// WHAT IS NOT KNOWN WITHOUT TYPES.  A method call `x.m()` is charged the
+// union of the rows of every method called `m` that takes the same number
+// of arguments, in this file and in the table's impls. When the receiver's
+// type would pick exactly one of them the compiler's row can be smaller.
+// A call through a trait bound that binds an effect parameter is charged
+// that parameter. A name the table has no row for costs nothing, and the
+// caller is told by the table's holes, not by a guess.
+//
+// NO EFFECTS.
+
+use std.str
+use std.list
+use nsytoken
+use nsyast
+use nsycheck
+use nsyvisit
+
+// A function's row: what it declares, and what it actually costs.
+//
+// BOTH, AND THE PAIR IS THE POINT.  The declared clause is a claim and
+// the inferred row is the measurement, and every question worth asking is
+// about the difference: a clause narrower than the row is a program the
+// compiler refuses; one wider is an over-declaration a reader is entitled
+// to know about.
+pub struct NsyRow
+    // The function's name; a method is named by the method alone and its
+    // type is in `owner`.
+    name: Str
+    module: Str
+    // The key of the impl's target type, for a method; `""` otherwise.
+    owner: Str
+    // What the source wrote, `written` and all: `fn go() []` is not
+    // `fn go()`.
+    declared: NsyEffects
+    // The union SPEC § 5.2 charges: what the body performs, plus every
+    // row reachable from it. An `async fn` carries `async`.
+    inferred: [NsyEffectLabel]
+    // The effect parameters the declared clause names and the body can
+    // charge: the `e` of `fn count<S: Read[e]>(s: S) -> Int [e]`.
+    polymorphic: [Str]
+    is_async: Bool
+    is_pub: Bool
+    // A function a reader outside it relies on (SPEC § 5.3): a `pub`
+    // function, a method on a `pub` type, a method of an impl of a `pub`
+    // trait, and `main`. A boundary writes its row.
+    is_boundary: Bool
+    span: NsySpan
+
+// What is wrong with a row.
+pub enum NsyEffKind
+    // A written clause that leaves out a label the body performs
+    // (`E3001`). The labels are on the fault.
+    NsyEfUndeclared
+    // A boundary that writes no clause while its body performs effects
+    // (`E3008`). The labels are the row that would be written.
+    NsyEfMissingClause
+    // A written clause that admits more than the body performs.
+    NsyEfOverDeclared
+    // An `@ffi` declaration whose clause is missing or does not hold
+    // `ffi` (`E3003`).
+    NsyEfFfiNoClause
+    // An impl of a trait with an effect parameter that supplies no
+    // clause.
+    NsyEfImplNoSupply
+    // A trait declaring more than one effect parameter.
+    NsyEfMultipleParams
+    // An effect-discharge block naming a label its body does not perform.
+    NsyEfIdleDischarge
+    // A row outside a budget a caller supplied. The budget is the
+    // caller's: this package has no opinion about which layer anyone is
+    // in.
+    NsyEfOverBudget
+
+// One effect fault: what, which labels it is about, and where.
+pub struct NsyEffFault
+    kind: NsyEffKind
+    name: Str
+    // The labels the fault is about: the undeclared ones, the
+    // over-declared ones, the ones outside the budget.
+    labels: [NsyEffectLabel]
+    span: NsySpan
+
+// Every row in a file, and everything wrong with them.
+pub struct NsyRows
+    rows: [NsyRow]
+    faults: [NsyEffFault]
+
+// One effect-discharge block (SPEC § 5.4): the labels it erases, and the
+// span of the statement.
+pub struct NsyDischarge
+    labels: [NsyEffectLabel]
+    span: NsySpan
+
+// ── the label algebra ───────────────────────────────────────────────
+//
+// Public because the whole vocabulary of an effect question is here, and a
+// consumer that re-implemented it would get the polymorphic case wrong:
+// `NsyEffPoly` compares by NAME, and a union that compared variants
+// structurally would fold two different bound parameters into one.
+
+fn label_text(l: NsyEffectLabel) -> Str
+    nsyast.effect_text(l)
+
+fn label_eq(a: NsyEffectLabel, b: NsyEffectLabel) -> Bool
+    label_text(a) == label_text(b)
+
+// Is the label in the set?
+//
+// ```novo
+// use nsyast
+// use nsyeffect
+//
+// fn main() [io]
+//     println("${nsyeffect.holds([NsyEffIo], NsyEffIo)}")
+// ```
+pub fn holds(labels: [NsyEffectLabel], one: NsyEffectLabel) -> Bool
+    for l in labels
+        if label_eq(l, one)
+            return true
+    false
+
+// Every label in either, once, in the order labels are printed in: by
+// spelling.
+//
+// ```novo
+// use nsyast
+// use nsyeffect
+//
+// fn main() [io]
+//     println(nsyeffect.row_text(nsyeffect.union([NsyEffNet], [NsyEffFs, NsyEffNet])))
+// ```
+pub fn union(a: [NsyEffectLabel], b: [NsyEffectLabel]) -> [NsyEffectLabel]
+    var out: [NsyEffectLabel] = []
+    for l in list.concat(a, b)
+        if not holds(out, l)
+            insert_sorted(var out, l)
+    out
+
+fn insert_sorted(var out: [NsyEffectLabel], l: NsyEffectLabel)
+    var at = 0
+    while at < list.len(out) and label_text(out[at]) < label_text(l)
+        at = at + 1
+    let head = list.slice(out, 0, at)
+    let tail = list.slice(out, at, list.len(out))
+    out = list.concat(list.concat(head, [l]), tail)
+
+// Every label in `a` that is not in `b`.  What a discharge computes, and
+// what an over-declaration is.
+pub fn difference(a: [NsyEffectLabel], b: [NsyEffectLabel]) -> [NsyEffectLabel]
+    var out: [NsyEffectLabel] = []
+    for l in union(a, [])
+        if not holds(b, l)
+            list.push(out, l)
+    out
+
+// Is every label of `a` in `b`?  The subset test a budget check is.
+pub fn within(a: [NsyEffectLabel], b: [NsyEffectLabel]) -> Bool
+    list.len(difference(a, b)) == 0
+
+// The set as source text: `[io, fs]`, or `[]` for the empty one.
+pub fn row_text(labels: [NsyEffectLabel]) -> Str
+    var words: [Str] = []
+    for l in labels
+        list.push(words, label_text(l))
+    "[" + list.join(words, ", ") + "]"
+
+// ── one function, as the walk sees it ───────────────────────────────
+
+struct Info
+    var name: Str
+    var owner: Str
+    var f: NsyFn
+    var is_pub: Bool
+    var is_boundary: Bool
+
+// A function's clause, with the implicit `async` of an `async fn`.
+fn declared_labels(f: NsyFn) -> [NsyEffectLabel]
+    if f.is_async
+        return union(f.effects.labels, [NsyEffAsync])
+    union(f.effects.labels, [])
+
+fn is_test(f: NsyFn) -> Bool
+    match nsyast.find_annot(f.annots, "test")
+        Some(a) => true
+        None    => false
+
+fn has_ffi_annot(f: NsyFn) -> Bool
+    match nsyast.find_annot(f.annots, "ffi")
+        Some(a) => true
+        None    => false
+
+// The types a file declares public, by name, and its public traits.
+fn public_names(tree: NsyTree) -> [Str]
+    var out: [Str] = []
+    for d in tree.decls
+        if nsyast.decl_is_pub(d)
+            list.push(out, nsyast.decl_name(d))
+    out
+
+fn collect_infos(tree: NsyTree) -> [Info]
+    let pubs = public_names(tree)
+    var out: [Info] = []
+    for d in tree.decls
+        match d.kind
+            NsyDcFn(f)    =>
+                list.push(out, Info { name: f.name, owner: "", f: f, is_pub: f.is_pub,
+                                      is_boundary: f.is_pub or f.name == "main" })
+            NsyDcImpl(im) =>
+                let key = nsyast.impl_target_key(im.target)
+                let boundary = list.contains(pubs, key) or im.trait_name != "" and list.contains(pubs, im.trait_name)
+                for f in im.fns
+                    list.push(out, Info { name: f.name, owner: key, f: f, is_pub: f.is_pub,
+                                          is_boundary: boundary or f.is_pub })
+            _             => ()
+    out
+
+// ── the walk ────────────────────────────────────────────────────────
+
+struct Walk
+    var res: NsyResolution
+    var infos: [Info]
+    // The inferred row of each function so far, parallel to `infos`.
+    var cur: [[NsyEffectLabel]]
+    var tparams: [NsyTypeParam]
+    var fn_fields: [Str]
+    var field_rows: [[NsyEffectLabel]]
+    var sig_names: [Str]
+    var sig_arity: [Int]
+    var sig_rows: [[NsyEffectLabel]]
+    var reg_prefixes: [Str]
+    // What the function being walked performs.
+    var acc: [NsyEffectLabel]
+    var idle: [NsyDischarge]
+    // The starts of the expressions already charged as the callee of a
+    // call, so that the name is not charged again as a function value.
+    var charged: [Int]
+
+fn add_labels(var w: Walk, ls: [NsyEffectLabel])
+    if list.len(ls) > 0
+        w.acc = union(w.acc, ls)
+
+// The row a caller is charged for calling `info`: what it wrote, or what
+// its body infers. The `async` an `async fn` carries implicitly is not
+// charged to a caller, which pays for the suspension at its own `await`.
+fn row_charged(w: Walk, i: Int) -> [NsyEffectLabel]
+    let info = w.infos[i]
+    if info.f.effects.written
+        return declared_labels(info.f)
+    if info.f.is_async
+        return difference(w.cur[i], [NsyEffAsync])
+    w.cur[i][:]
+
+fn info_at(w: Walk, start: Int) -> Int
+    var i = 0
+    while i < list.len(w.infos)
+        if w.infos[i].owner == "" and w.infos[i].f.span.start == start
+            return i
+        i = i + 1
+    -1
+
+fn fn_type_labels(ty: ?NsyType) -> [NsyEffectLabel]
+    match ty
+        None    => []
+        Some(t) =>
+            match t.kind
+                NsyTyFn(ps, ret, eff) => eff.labels[:]
+                NsyTyParen(inner)     => fn_type_labels(Some(inner))
+                _                     => []
+
+fn is_print(name: Str) -> Bool
+    name == "println" or name == "print" or name == "eprintln" or name == "eprint"
+
+fn charge_name(var w: Walk, callee: NsyExpr, name: Str, nargs: Int)
+    list.push(w.charged, callee.span.start)
+    match nsycheck.binding_at(w.res, callee.span.start)
+        None    => ()
+        Some(b) => charge_symbol(var w, b.symbol, name)
+
+fn charge_symbol(var w: Walk, s: NsySymbol, name: Str)
+    match s.kind
+        NsySymFn    =>
+            if s.module == "" and nsytoken.span_len(s.span) > 0
+                let i = info_at(w, s.span.start)
+                if i >= 0
+                    add_labels(var w, row_charged(w, i))
+                else
+                    add_labels(var w, s.effects.labels)
+            else if s.module == "" and is_register_accessor(w, name)
+                add_labels(var w, [NsyEffHw])
+            else if (s.module == "" or s.module == "prelude") and is_print(name)
+                add_labels(var w, [NsyEffIo])
+            else
+                add_labels(var w, s.effects.labels)
+        NsySymLocal => add_labels(var w, fn_type_labels(s.ty))
+        NsySymParam => add_labels(var w, fn_type_labels(s.ty))
+        _           => ()
+
+fn is_register_accessor(w: Walk, name: Str) -> Bool
+    for p in w.reg_prefixes
+        if str.starts_with(name, p)
+            return true
+    false
+
+// `recv.name(args)`: a function-typed field first, then a method of that
+// name and that many arguments, in this file and in the table's impls.
+fn charge_method(var w: Walk, recv: NsyExpr, name: Str, nargs: Int)
+    var k = 0
+    while k < list.len(w.fn_fields)
+        if w.fn_fields[k] == name
+            add_labels(var w, w.field_rows[k])
+            return
+        k = k + 1
+    for i in list.range(0, list.len(w.infos))
+        let info = w.infos[i]
+        if info.owner != "" and info.name == name and arity_of(info.f.params) == nargs
+            add_labels(var w, row_charged(w, i))
+    for j in list.range(0, list.len(w.sig_names))
+        if w.sig_names[j] == name and w.sig_arity[j] == nargs
+            add_labels(var w, concrete(w.sig_rows[j]))
+    for e in w.res.scope.impls
+        if e.module != ""
+            for m in e.methods
+                if m.name == name and m.min_args == nargs
+                    add_labels(var w, m.effects.labels)
+    add_bound_effect(var w, recv)
+
+// The labels of a set that are named effects, leaving out the effect
+// parameters a trait's signature writes for its implementors to supply.
+fn concrete(ls: [NsyEffectLabel]) -> [NsyEffectLabel]
+    var out: [NsyEffectLabel] = []
+    for l in ls
+        match l
+            NsyEffPoly(n) => ()
+            _             => list.push(out, l)
+    out
+
+fn arity_of(params: [NsyParam]) -> Int
+    var n = 0
+    for p in params
+        if p.name != "self"
+            n = n + 1
+    n
+
+// A call on a value whose type is a type parameter bound to a trait that
+// binds an effect parameter costs that parameter.
+fn add_bound_effect(var w: Walk, recv: NsyExpr)
+    match recv.kind
+        NsyExVar(n) =>
+            match nsycheck.binding_at(w.res, recv.span.start)
+                None    => ()
+                Some(b) =>
+                    match b.symbol.ty
+                        None    => ()
+                        Some(t) =>
+                            match t.kind
+                                NsyTyName(tn) => add_for_tparam(var w, tn)
+                                _             => ()
+        _           => ()
+
+fn add_for_tparam(var w: Walk, tname: Str)
+    for tp in w.tparams
+        if tp.name == tname
+            for b in tp.bounds
+                match b.binds_effect
+                    Some(e) => add_labels(var w, [NsyEffPoly(e)])
+                    None    => ()
+
+fn charge_call(var w: Walk, callee: NsyExpr, nargs: Int)
+    match callee.kind
+        NsyExVar(n)          => charge_name(var w, callee, n, nargs)
+        NsyExField(r, n)     => charge_field_call(var w, callee, r, n, nargs)
+        NsyExSafeField(r, n) => charge_method(var w, r, n, nargs)
+        _                    => ()
+
+fn charge_field_call(var w: Walk, callee: NsyExpr, recv: NsyExpr, name: Str, nargs: Int)
+    match nsycheck.binding_at(w.res, callee.span.stop - 1)
+        Some(b) => charge_symbol(var w, b.symbol, name)
+        None    => charge_method(var w, recv, name, nargs)
+
+impl NsyVisitor[] for Walk
+    fn enter_expr(var self, value: NsyExpr) -> Bool
+        match value.kind
+            NsyExCall(c, args) =>
+                if not list.contains(self.charged, value.span.start)
+                    charge_call(var self, c, list.len(args))
+            NsyExPipe(l, rt)   =>
+                match rt.kind
+                    NsyExCall(c, args) =>
+                        list.push(self.charged, rt.span.start)
+                        charge_call(var self, c, list.len(args) + 1)
+                    _                  => charge_call(var self, rt, 1)
+            NsyExAwait(x)      => add_labels(var self, [NsyEffAsync])
+            NsyExVar(n)        => charge_value(var self, value, n)
+            _                  => ()
+        true
+
+    fn enter_stmt(var self, stmt: NsyStmt) -> Bool
+        match stmt.kind
+            NsyStDischarge(eff, body) =>
+                walk_discharge(var self, stmt, eff, body)
+                false
+            NsyStDecl(d)              => false
+            _                         => true
+
+// A name used as a value: a module variable costs `mutate`, and a function
+// referenced without being called costs what calling it would (SPEC § 5.5).
+fn charge_value(var w: Walk, value: NsyExpr, name: Str)
+    if list.contains(w.charged, value.span.start)
+        return
+    match nsycheck.binding_at(w.res, value.span.start)
+        None    => ()
+        Some(b) =>
+            if b.symbol.kind == NsySymVar
+                add_labels(var w, [NsyEffMutate])
+            if b.symbol.kind == NsySymFn and b.symbol.module == "" and nsytoken.span_len(b.symbol.span) > 0
+                let i = info_at(w, b.symbol.span.start)
+                if i >= 0
+                    add_labels(var w, row_charged(w, i))
+
+// An effect-discharge block: its body is walked on its own, the labels it
+// names are erased from what leaves it, and a label it names that the body
+// never performed is reported.
+fn walk_discharge(var w: Walk, stmt: NsyStmt, eff: NsyEffects, body: [NsyStmt])
+    let outer = w.acc
+    w.acc = []
+    nsyvisit.walk_stmts(var w, body)
+    let inner = w.acc
+    w.acc = union(outer, difference(inner, eff.labels))
+    list.push(w.idle, NsyDischarge { labels: difference(eff.labels, inner), span: stmt.span })
+
+// The row of a function body under the rows known so far.
+fn infer(var w: Walk, i: Int) -> [NsyEffectLabel]
+    let f = w.infos[i].f
+    w.acc = []
+    w.tparams = f.tparams[:]
+    nsyvisit.walk_stmts(var w, f.body)
+    if f.is_async
+        return union(w.acc, [NsyEffAsync])
+    union(w.acc, [])
+
+fn same_set(a: [NsyEffectLabel], b: [NsyEffectLabel]) -> Bool
+    within(a, b) and within(b, a)
+
+fn polymorphic_of(declared: [NsyEffectLabel], inferred: [NsyEffectLabel]) -> [Str]
+    var out: [Str] = []
+    for l in union(declared, inferred)
+        match l
+            NsyEffPoly(n) => list.push(out, n)
+            _             => ()
+    out
+
+// ── the fields and trait signatures a method call can land on ───────
+
+fn collect_fn_fields(tree: NsyTree, var names: [Str], var rows: [[NsyEffectLabel]])
+    for d in tree.decls
+        match d.kind
+            NsyDcStruct(s) =>
+                for f in s.fields
+                    match f.ty.kind
+                        NsyTyFn(ps, ret, eff) =>
+                            list.push(names, f.name)
+                            list.push(rows, eff.labels[:])
+                        _                     => ()
+            _              => ()
+
+fn collect_sigs(tree: NsyTree, var names: [Str], var arity: [Int], var rows: [[NsyEffectLabel]])
+    for d in tree.decls
+        match d.kind
+            NsyDcTrait(t) =>
+                for m in t.members
+                    match m
+                        NsyTmSig(g)     =>
+                            list.push(names, g.name)
+                            list.push(arity, arity_of(g.params))
+                            list.push(rows, g.effects.labels[:])
+                        NsyTmDefault(f) =>
+                            list.push(names, f.name)
+                            list.push(arity, arity_of(f.params))
+                            list.push(rows, f.effects.labels[:])
+            _             => ()
+
+fn register_prefixes(tree: NsyTree) -> [Str]
+    var out: [Str] = []
+    for d in tree.decls
+        match d.kind
+            NsyDcRegister(rg)      => list.push(out, str.lower(rg.name) + "_")
+            NsyDcPeripheral(p)     =>
+                for rg in p.registers
+                    list.push(out, str.lower(rg.name) + "_")
+            NsyDcPeripheralType(p) =>
+                for rg in p.registers
+                    list.push(out, str.lower(rg.name) + "_")
+            _                      => ()
+    out
+
+// ── the file-level faults ───────────────────────────────────────────
+
+fn row_faults(rows: [NsyRow], infos: [Info], var out: [NsyEffFault])
+    for i in list.range(0, list.len(rows))
+        let row = rows[i]
+        let f = infos[i].f
+        if not is_test(f)
+            if row.declared.written
+                let missing = difference(row.inferred, declared_labels(f))
+                if list.len(missing) > 0
+                    list.push(out, NsyEffFault { kind: NsyEfUndeclared,
+                        name: row.name,
+                        labels: missing,
+                        span: row.span })
+                let extra = difference(declared_labels(f), row.inferred)
+                if list.len(extra) > 0 and no_poly(extra)
+                    list.push(out, NsyEffFault { kind: NsyEfOverDeclared,
+                        name: row.name,
+                        labels: extra,
+                        span: row.span })
+            else if row.is_boundary
+                let shown = difference(row.inferred, [NsyEffAsync])
+                if list.len(shown) > 0
+                    list.push(out, NsyEffFault { kind: NsyEfMissingClause,
+                        name: row.name,
+                        labels: shown,
+                        span: row.span })
+        if has_ffi_annot(f) and not holds(f.effects.labels, NsyEffFfi)
+            list.push(out,
+                NsyEffFault { kind: NsyEfFfiNoClause, name: row.name, labels: [], span: row.span })
+
+fn no_poly(ls: [NsyEffectLabel]) -> Bool
+    for l in ls
+        match l
+            NsyEffPoly(n) =>
+                return false
+            _             => ()
+    true
+
+fn declaration_faults(tree: NsyTree, var out: [NsyEffFault])
+    var supplying: [Str] = []
+    for d in tree.decls
+        match d.kind
+            NsyDcTrait(t) =>
+                if list.len(t.effect_params) > 1
+                    list.push(out, NsyEffFault { kind: NsyEfMultipleParams,
+                        name: t.name,
+                        labels: [],
+                        span: d.span })
+                if list.len(t.effect_params) == 1
+                    list.push(supplying, t.name)
+            _             => ()
+    for d in tree.decls
+        match d.kind
+            NsyDcImpl(im) =>
+                if list.contains(supplying, im.trait_name) and not im.effects.written
+                    list.push(out, NsyEffFault { kind: NsyEfImplNoSupply,
+                        name: im.trait_name,
+                        labels: [],
+                        span: d.span })
+            _             => ()
+
+// The rows of a file, computed over its resolution.
+//
+// One call for the whole file because the answer is a fixed point over the
+// call graph; asking function by function would recompute each recursive
+// component once per member.
+//
+// ```novo
+// use nsytoken
+// use nsyparse
+// use nsycheck
+// use nsyeffect
+//
+// fn main() [io]
+//     let s = nsytoken.source("fn main()\n    println(\"x\")\n")
+//     let r = nsyparse.parse(s)
+//     let res = nsycheck.resolve(s, r.tree, nsycheck.empty_table())
+//     println("${list.len(nsyeffect.rows_of(s, r.tree, res).rows)}")
+// ```
+pub fn rows_of(src: NsySource, tree: NsyTree, res: NsyResolution) -> NsyRows
+    let infos = collect_infos(tree)
+    var cur: [[NsyEffectLabel]] = []
+    for info in infos
+        list.push(cur, [])
+    var fnames: [Str] = []
+    var frows: [[NsyEffectLabel]] = []
+    collect_fn_fields(tree, var fnames, var frows)
+    var snames: [Str] = []
+    var sarity: [Int] = []
+    var srows: [[NsyEffectLabel]] = []
+    collect_sigs(tree, var snames, var sarity, var srows)
+    var w = Walk { res: res, infos: infos[:], cur: cur, tparams: [], fn_fields: fnames, field_rows: frows,
+                   sig_names: snames, sig_arity: sarity, sig_rows: srows,
+                   reg_prefixes: register_prefixes(tree), acc: [], idle: [], charged: [] }
+    var changed = true
+    var rounds = 0
+    while changed and rounds <= list.len(infos) + 1
+        changed = false
+        for i in list.range(0, list.len(infos))
+            w.idle = []
+            w.charged = []
+            let next = infer(var w, i)
+            if not same_set(next, w.cur[i])
+                w.cur[i] = next[:]
+                changed = true
+        rounds = rounds + 1
+    var rows: [NsyRow] = []
+    var faults: [NsyEffFault] = []
+    for i in list.range(0, list.len(infos))
+        let info = infos[i]
+        let f = info.f
+        w.idle = []
+        w.charged = []
+        let final_row = infer(var w, i)
+        for g in w.idle
+            if list.len(g.labels) > 0
+                list.push(faults, NsyEffFault { kind: NsyEfIdleDischarge,
+                    name: f.name,
+                    labels: g.labels,
+                    span: g.span })
+        list.push(rows, NsyRow { name: f.name, module: "", owner: info.owner, declared: f.effects,
+                                 inferred: final_row, polymorphic: polymorphic_of(declared_labels(f), final_row),
+                                 is_async: f.is_async, is_pub: info.is_pub, is_boundary: info.is_boundary,
+                                 span: f.span })
+    row_faults(rows, infos, var faults)
+    declaration_faults(tree, var faults)
+    NsyRows { rows: rows, faults: faults }
+
+// The row of one function by name, from a computed set.  A method is found
+// by the method's name; the first of that name answers.
+pub fn row_of(rows: NsyRows, module: Str, name: Str) -> ?NsyRow
+    for r in rows.rows
+        if r.module == module and r.name == name
+            return Some(r)
+    None
+
+// The row of the function containing `offset`: what a hover shows beside a
+// signature, and what an editor underlines when a clause is narrower than
+// the body.
+pub fn row_at(rows: NsyRows, offset: Int) -> ?NsyRow
+    for r in rows.rows
+        if nsytoken.span_holds(r.span, offset)
+            return Some(r)
+    None
+
+// ── budgets, without an opinion ─────────────────────────────────────
+
+// The rows that go outside a budget.
+//
+// THE BUDGET IS THE CALLER'S ARGUMENT.  This package does not know what
+// `core` means, does not read a manifest, and has no list of layers: those
+// live in the toolchain, which is where they are enforced and where they
+// change. What this answers is the arithmetic the enforcement is made of,
+// so a package audit, a CI check and an editor's warning get the same
+// answer from the same implementation.
+//
+// `pub_only` restricts the answer to the public functions the layer rules
+// are about: a private helper's effects are charged to whatever public
+// function reaches it, so reporting the helper as well reports one fault
+// twice.
+pub fn check_budget(rows: NsyRows, budget: [NsyEffectLabel], pub_only: Bool) -> [NsyEffFault]
+    var out: [NsyEffFault] = []
+    for r in rows.rows
+        if r.is_pub or not pub_only
+            let over = difference(r.inferred, budget)
+            if list.len(over) > 0
+                list.push(out,
+                    NsyEffFault { kind: NsyEfOverBudget, name: r.name, labels: over, span: r.span })
+    out
+
+// ── discharge blocks ────────────────────────────────────────────────
+
+struct Finder
+    var found: [NsyDischarge]
+
+impl NsyVisitor[] for Finder
+    fn enter_stmt(var self, stmt: NsyStmt) -> Bool
+        match stmt.kind
+            NsyStDischarge(eff, body) => list.push(self.found, NsyDischarge { labels: eff.labels, span: stmt.span })
+            _                         => ()
+        true
+
+// Every effect-discharge block (SPEC § 5.4) in a file, with the labels it
+// erases.
+//
+// A list rather than a verdict: whether a discharge is allowed is a policy,
+// a `core` package may have none, and the policy is the caller's.
+pub fn discharges(src: NsySource, tree: NsyTree) -> [NsyDischarge]
+    var f = Finder { found: [] }
+    nsyvisit.walk_tree(var f, tree)
+    f.found
+
+// A one-line message for an effect fault.
+//
+// ```novo
+// use nsyast
+// use nsyeffect
+//
+// fn main() [io]
+//     let f = NsyEffFault { kind: NsyEfUndeclared, name: "go", labels: [NsyEffIo],
+//                           span: NsySpan { start: 0, stop: 0 } }
+//     println(nsyeffect.fault_message(f))
+// ```
+pub fn fault_message(fault: NsyEffFault) -> Str
+    let row = row_text(fault.labels)
+    match fault.kind
+        NsyEfUndeclared     => "function '" + fault.name + "' performs " + row + " that its effect clause does not declare"
+        NsyEfMissingClause  => "exported function '" + fault.name + "' needs its effect row: " + row
+        NsyEfOverDeclared   => "function '" + fault.name + "' declares " + row + " that its body never performs"
+        NsyEfFfiNoClause    => "@ffi declaration '" + fault.name + "' must declare [ffi]"
+        NsyEfImplNoSupply   => "impl of '" + fault.name + "' supplies no effect clause for the trait's effect parameter"
+        NsyEfMultipleParams => "trait '" + fault.name + "' declares more than one effect parameter"
+        NsyEfIdleDischarge  => "discharge block in '" + fault.name + "' erases " + row + " that its body never performs"
+        NsyEfOverBudget     => "function '" + fault.name + "' performs " + row + ", which the budget does not admit"

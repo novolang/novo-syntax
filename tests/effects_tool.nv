@@ -1,0 +1,123 @@
+// effects_tool.nv — print the effect rows of every file named in a list, in
+// the format of `novo parse --effects`, so the two can be compared.
+//
+//   novo run tests/effects_tool.nv -- STDLIB_ROWS PRELUDE_ROWS EFFECT_ROWS LIST
+//
+// EFFECT_ROWS is the output of `novo parse --effects=stdlib`.  Prints, for
+// each file, `FILE <path>`, the `Effects` section and the `Diags` section.
+
+use std.str
+use std.list
+use std.fs
+use std.env
+use nsytoken
+use nsyast
+use nsyparse
+use nsylex
+use nsycheck
+use nsyeffect
+
+fn kind_of(word: Str) -> NsySymKind
+    match word
+        "struct" => NsySymStruct
+        "enum"   => NsySymEnum
+        "trait"  => NsySymTrait
+        _        => NsySymFn
+
+fn labels_of(text: Str) -> [NsyEffectLabel]
+    var out: [NsyEffectLabel] = []
+    if text != "-"
+        for w in str.split(text, ",")
+            match nsyast.effect_of(w)
+                Some(l) => list.push(out, l)
+                None    => ()
+    out
+
+// The two row files as one table: the signatures give the symbols and the
+// effect rows give each its labels.
+fn table_of_rows(sigs: Str, prelude: Str, effects: Str) -> NsySigTable
+    var syms: [NsySymbol] = []
+    var eff: [NsyEffectLabel] = []
+    for line in str.split(prelude, "\n")
+        let cols = str.split(line, " ")
+        if list.len(cols) >= 2 and (cols[0] == "fn" or cols[0] == "struct" or cols[0] == "enum" or cols[0] == "trait")
+            list.push(syms, nsycheck.symbol(cols[1], kind_of(cols[0]), "prelude"))
+        if list.len(cols) >= 4 and cols[0] == "gated" and cols[2] != "impl" and cols[2] != "method"
+            list.push(syms, nsycheck.symbol(cols[3], kind_of(cols[2]), "prelude"))
+    var withfx: [NsySymbol] = []
+    for s in syms
+        list.push(withfx, s)
+    var rows: [NsySymbol] = []
+    for line in str.split(effects, "\n")
+        let cols = str.split(line, " ")
+        if list.len(cols) == 3 and cols[0] != "StdlibEffects"
+            list.push(rows, nsycheck.symbol_with_effects(cols[1], cols[0], labels_of(cols[2])))
+    nsycheck.table_from(list.concat(withfx, rows), [])
+
+fn labels_text(ls: [NsyEffectLabel]) -> Str
+    if list.len(ls) == 0
+        return "-"
+    var words: [Str] = []
+    for l in ls
+        list.push(words, nsyast.effect_text(l))
+    list.join(words, ",")
+
+fn owner_name(r: NsyRow) -> Str
+    if r.owner == ""
+        return r.name
+    r.owner + "." + r.name
+
+// Where the `fn` keyword of a declaration is: the compiler's rows sit
+// there, not at the annotation or the `pub` in front.
+fn fn_position(src: NsySource, sp: NsySpan) -> NsyLineCol
+    for t in nsytoken.without_trivia(nsylex.lex(src))
+        if t.span.start >= sp.start and t.span.start < sp.stop
+            match t.kind
+                NsyTkKeyword(kw) =>
+                    if kw == NsyKwFn
+                        return nsytoken.line_col(src, t.span.start)
+                _                => ()
+    nsytoken.line_col(src, sp.start)
+
+fn report(name: Str, src: NsySource, rows: NsyRows) [io]
+    println("FILE ${name}")
+    println("Effects ${list.len(rows.rows)}")
+    var lines: [Str] = []
+    for r in rows.rows
+        let lc = fn_position(src, r.span)
+        var word = "fn"
+        if r.owner != ""
+            word = "method"
+        var verdict = "impure"
+        if list.len(r.inferred) == 0
+            verdict = "pure"
+        var dec_all = nsyeffect.union(r.declared.labels, [])
+        if r.is_async
+            dec_all = nsyeffect.union(dec_all, [NsyEffAsync])
+        list.push(lines,
+            "${lc.line}:${lc.col} ${word} ${owner_name(r)} dec=${labels_text(dec_all)} inf=${labels_text(r.inferred)} ${verdict}")
+    for l in lines
+        println(l)
+    var diags: [Str] = []
+    for f in rows.faults
+        let lc = fn_position(src, f.span)
+        match f.kind
+            NsyEfUndeclared    =>
+                for l in f.labels
+                    list.push(diags, "${lc.line}:${lc.col} E3001 ${nsyast.effect_text(l)}")
+            NsyEfMissingClause => list.push(diags, "${lc.line}:${lc.col} E3008")
+            NsyEfFfiNoClause   => list.push(diags, "${lc.line}:${lc.col} E3003")
+            _                  => ()
+    println("Diags ${list.len(diags)}")
+    for d in diags
+        println(d)
+
+fn main() [io, fs]
+    let args = env.args()
+    let table = table_of_rows(fs.read(args[1]) ?? "", fs.read(args[2]) ?? "", fs.read(args[3]) ?? "")
+    for name in str.split(fs.read(args[4]) ?? "", "\n")
+        if name != ""
+            let src = nsytoken.source(fs.read(name) ?? "")
+            let tree = nsyparse.parse(src).tree
+            let res = nsycheck.resolve(src, tree, table)
+            report(name, src, nsyeffect.rows_of(src, tree, res))
