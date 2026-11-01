@@ -142,6 +142,32 @@ compiler's lowering leaves alone agree with `novo parse --ast` over the
 repository's `.nv` files the compiler accepts, and no clean file gets a fault.
 The numbers are in the commit message.
 
+### The printer (`nsyprint`)
+
+`nsyprint` is implemented. Its criterion is round-trip tree identity: parsing
+the printed text gives the tree that was printed, and printing that tree gives
+the same text again. Every child is printed at the binding level its place
+requires, by comparing `nsyast.binop_level` and its companions; a literal is
+printed from its span and, when the span lies outside the source, from its
+value; an interpolated string keeps its literal runs as the source spelled them
+and prints each hole as `${expr:format}`; an error node prints the source it
+covers.
+
+Changed against the planned interface:
+
+- The printer takes the tree and the source, not the token stream. Comments and
+  blank-line runs are tokens, and re-interleaving them by span is not done, so
+  `NsyStyle.trivia` and `NsyStyle.width`, the `toks` parameters, `is_canonical`,
+  `first_difference` and `write_tree` are not in this release. Printed text has
+  no comments in it.
+- `NsyStyle` is an indentation and a count of blank lines between top-level
+  declarations. `print_type` and `print_pat` take no style.
+
+Agreement: parsing, printing and parsing again gives the same tree, by
+`nsydump` text, for every `.nv` file in the repository that the compiler
+accepts (19,439 files), and printing the second tree gives the first printed
+text again.
+
 ### Known
 
 - `Vec[`, `Deque[`, `String[` and `Map[` are an identifier and a bracket

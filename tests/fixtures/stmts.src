@@ -183,6 +183,7 @@ fn matching(v: Shape, xs: [Int], t: (Int, Int), o: ?Int)
         Point { x, y: 0 } => 8
         Point { x, .. } => 9
         Point { } => 10
+        Point { .. } => 12
         z => 11
     match n
         1 => return 1

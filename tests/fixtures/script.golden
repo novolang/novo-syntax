@@ -1,0 +1,45 @@
+Program 8
+  TopStmt
+    Let greeting mut=0 ty=0
+      Lit Str "hello"
+  TopStmt
+    VarStmt count ty=0
+      Lit Int 0
+  TopStmt
+    Assign +=
+      Var count
+      Lit Int 1
+  TopStmt
+    ExprStmt
+      Call 1
+        Var println
+        Arg label=- var=0
+          Var greeting
+  TopStmt
+    ExprStmt
+      If branches=0
+        Cond
+          Binop >
+            Var count
+            Lit Int 0
+        Then 1
+          ExprStmt
+            Call 1
+              Var println
+              Arg label=- var=0
+                Lit Str "positive"
+  TopStmt
+    For ty=0
+      PVar i
+      Binop ..
+        Lit Int 0
+        Lit Int 3
+      Body 1
+        Assign +=
+          Var count
+          Var i
+  Const LIMIT ty=0 pub=0
+    Lit Int 10
+  Fn main async=0 const=0 tparams=- params=0 ret=0 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+    Body 1
+      Pass

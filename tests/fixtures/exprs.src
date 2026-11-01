@@ -135,3 +135,10 @@ fn match_as_argument(x: Int)
         0 => 1
         _ => 2)
     let n2 = -5
+
+fn struct_with_a_block_lambda()
+    let held = Holder { f: v4 =>
+        let from_field = v4
+        v4 }
+    let two = Pair { a: 1, f: v5 =>
+        v5 }

@@ -1,4 +1,4 @@
-Program 6
+Program 7
   Struct Bare tparams=- fields=0 annots=0 pub=0
   Trait Marker tparams=- effparams=- bounds=- assoc=0 members=0 annots=0 pub=0
   Impl trait=Marker for=Bare targs=0 effs=- effw=0 assoc=0 fns=0 pass=0
@@ -46,3 +46,9 @@ Program 6
               PField x short
             Body expr
               Lit Int 2
+  Fn one_tuple async=0 const=0 tparams=- params=1 ret=0 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+    Param a mut=0 default=0
+      TTuple 1
+        TName Int
+    Body 1
+      Pass

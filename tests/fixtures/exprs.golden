@@ -1,4 +1,4 @@
-Program 10
+Program 11
   Fn literals async=0 const=0 tparams=- params=0 ret=0 ro=0 effs=- effw=0 annots=0 pub=0 body=1
     Body 15
       Let a mut=0 ty=0
@@ -568,3 +568,21 @@ Program 10
       Let n2 mut=0 ty=0
         Unop -
           Lit Int 5
+  Fn struct_with_a_block_lambda async=0 const=0 tparams=- params=0 ret=0 ro=0 effs=- effw=0 annots=0 pub=0 body=1
+    Body 2
+      Let held mut=0 ty=0
+        StructLit Holder 1
+          SField f
+            Lambda params=v4 parens=0 body=block
+              Let from_field mut=0 ty=0
+                Var v4
+              ExprStmt
+                Var v4
+      Let two mut=0 ty=0
+        StructLit Pair 2
+          SField a
+            Lit Int 1
+          SField f
+            Lambda params=v5 parens=0 body=block
+              ExprStmt
+                Var v5

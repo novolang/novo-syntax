@@ -1,0 +1,50 @@
+// roundtrip_tool.nv — for each file in a list, parse it, print the tree,
+// parse the printed text, and say whether the two trees are the same
+// (by `nsydump` text, which has no spans) and whether printing the second
+// tree gives the first printed text again.
+//
+//   novo run tests/roundtrip_tool.nv -- LIST
+//
+// Prints `DIFF <path> <first differing line>` or `UNSTABLE <path>` for a
+// file that fails, and the totals last.
+
+use std.str
+use std.list
+use std.fs
+use std.env
+use nsytoken
+use nsyparse
+use nsyprint
+use nsydump
+
+fn first_difference(a: Str, b: Str) -> Str
+    let xs = str.split(a, "\n")
+    let ys = str.split(b, "\n")
+    for i in 0..list.len(xs)
+        if i >= list.len(ys) or xs[i] != ys[i]
+            return "line ${i}: ${xs[i]}"
+    "length"
+
+fn main() [io, fs]
+    let args = env.args()
+    let names = str.split(fs.read(args[1]) ?? "", "\n")
+    var same = 0
+    var bad = 0
+    for name in names
+        if name != ""
+            let src = nsytoken.source(fs.read(name) ?? "")
+            let first = nsyparse.parse(src)
+            let out = nsyprint.to_source(src, first.tree, nsyprint.canonical())
+            let again_src = nsytoken.source(out)
+            let again = nsyparse.parse(again_src)
+            let a = nsydump.report(src, first)
+            let b = nsydump.report(again_src, again)
+            if a != b
+                println("DIFF ${name} ${first_difference(a, b)}")
+                bad = bad + 1
+            else if nsyprint.to_source(again_src, again.tree, nsyprint.canonical()) != out
+                println("UNSTABLE ${name}")
+                bad = bad + 1
+            else
+                same = same + 1
+    println("same ${same} different ${bad}")

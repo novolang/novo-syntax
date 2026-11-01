@@ -9,10 +9,11 @@ and every answer is a value.
 
 The package is being built in layers. The lexer and the types it produces are
 in this release: `nsytoken` and `nsylex`. So are the syntax tree's types and
-the functions on them, `nsyast`; the parser, `nsyparse`; and a text form of the
-tree, `nsydump`. The visitor, the printer, name resolution, the per-function
-effect rows and the editor queries are **NOT IMPLEMENTED**: their declarations
-are kept in `planned/` and are not part of the package.
+the functions on them, `nsyast`; the parser, `nsyparse`; the printer,
+`nsyprint`; and a text form of the tree, `nsydump`. The visitor, name
+resolution, the per-function effect rows and the editor queries are **NOT
+IMPLEMENTED**: their declarations are kept in `planned/` and are not part of the
+package.
 
 ## What it is
 
@@ -40,6 +41,11 @@ The tree is the program **as written**. The compiler's own tree is lowered:
 `let (a, b) = e` arrives in it as a temporary and two field reads, `if let` as a
 two-arm `match`, and `a <<= b` as `a = a << b`. A formatter or an outline
 cannot work from that, so here each of those has a node of its own.
+
+A **printer** turns a tree back into source. Its criterion is not that the text
+looks tidy but that parsing it gives the tree that was printed. It parenthesises
+a child that binds more loosely than its place allows, prints a literal from the
+source the node's span covers, and prints an error node as the source it covers.
 
 **Trivia** are comments and runs of blank lines. In this package they are
 tokens, in source order, with spans, rather than being skipped. A lexical
@@ -95,6 +101,7 @@ Build and test with `novo pkg build` and `novo test tests`.
 | `nsytoken` | The span, the source with its line table, the keyword and punctuation tables, the trivia kinds, the lexical faults, the token itself, and the decoders for string escapes. |
 | `nsylex` | The lexer as a value. Feed it bytes and drain the tokens they completed, or lex a whole file in one call. |
 | `nsyparse` | The parser: `parse` for a source, `parse_tokens` for a stream the caller already has, `parse_expr`, `parse_type` and `parse_hole` for one construct, the faults it records, and the recovery points an editor re-parses from. |
+| `nsyprint` | The printer: `to_source` for a file, `print_tree`, `print_decl`, `print_stmt`, `print_expr`, `print_type` and `print_pat` into a `str.builder` the caller owns, and `print_signature` for a hover. |
 | `nsydump` | The tree as indented text in the line format of `novo parse --ast`, for tests and for comparing with the compiler. |
 | `nsyast` | The syntax tree as types, with a span on every node. It records the program as written, so `let (a, b) = e`, `if let` and `a <<= b` have nodes of their own. Beside the types: the effect words, the operator spellings and binding levels, the key an impl is filed under, and the accessors that answer one fact about any declaration. |
 
@@ -129,6 +136,12 @@ interpolation from the tokens the lexer already holds for it.
 **A tool that shows a fault calls `nsyparse.fault_message`** for a one-line
 description. A fault names the token the parser was at, and `resumed_at` is the
 span of source that was skipped to get back to a place parsing could continue.
+
+**A tool that writes a tree back calls `nsyprint.to_source`**, with the source the
+tree was parsed from, because a literal is printed from its span. A tree built
+by hand has spans that lie outside the source, and its literals are rendered from
+their values. `nsyprint.canonical` is the one style: four spaces, one blank line
+between declarations.
 
 ## The rules a user needs
 
@@ -177,10 +190,17 @@ span of source that was skipped to get back to a place parsing could continue.
 13. **A comparison is not associative, as in the compiler.** `a < b < c` is a
     fault, and so is `a .. b .. c`.
 
+14. **A printed tree parses back to itself.** `parse(print(t))` equals `t`, node
+    for node, and printing that tree gives the same text again.
+
 ## What is not included
 
-- **A visitor, a printer, name resolution, effect rows and editor queries.**
-  These are **NOT IMPLEMENTED**.
+- **A visitor, name resolution, effect rows and editor queries.** These are
+  **NOT IMPLEMENTED**.
+- **Comments in the printed text.** Comments and blank-line runs are tokens, and
+  the printer takes the tree alone, so a comment does not survive being printed.
+  Printing a file for any purpose that must keep its comments is not what this
+  release does.
 - **The checks the compiler makes inside its grammar actions.** A struct with no
   fields, a member whose default is written twice, a board device line with the
   wrong words, and the sizes of an embedded declaration are accepted here. They
@@ -220,6 +240,7 @@ novo test tests/nsylex_tests.nv          # the layout contract, and the lexer as
 novo test tests/nsylex_edge_tests.nv     # numbers, strings, comments, faults, pieces, re-lexing
 novo test tests/nsyast_tests.nv          # the tree's functions, over values built by hand
 novo test tests/nsyparse_tests.nv        # the parser, against fixtures with golden trees
+novo test tests/nsyprint_tests.nv        # the printer, by round trip over the same fixtures
 ```
 
 The vectors in the first and third suites are the reference front end's own. The
@@ -229,6 +250,9 @@ assertions are the ones the differential harness already makes against the
 compiler, restated over this package's stream with the trivia filtered out. The
 token stream was also compared name for name with `novo parse --tokens` over the
 repository's `.nv` files, whole and fed in seven-byte pieces.
+
+`novo run tests/roundtrip_tool.nv -- LIST` parses, prints and parses again each
+file in the list and compares the two trees by their `nsydump` text.
 
 Each fixture under `tests/fixtures` is a source file (`.src`) with a `.golden`
 beside it: the text `nsydump` makes of its tree, then a line for each fault.

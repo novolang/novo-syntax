@@ -1,7 +1,7 @@
 [package]
 name        = "novo-syntax"
 version     = "0.1.0"
-description = "novo-lang's own front end as a library: the indentation-sensitive lexer, the syntax tree as types, and a recovering parser for the whole grammar that answers the tree as written and a list of faults. Tokens carry spans into source the caller holds, comments and blank lines are tokens, and a broken file still has a tree. The visitor, the printer, name resolution, effect rows and editor queries are not in this release."
+description = "novo-lang's own front end as a library: the indentation-sensitive lexer, the syntax tree as types, a recovering parser for the whole grammar that answers the tree as written and a list of faults, and a printer whose output parses back to the same tree. Tokens carry spans into source the caller holds, comments and blank lines are tokens, and a broken file still has a tree. The visitor, name resolution, effect rows and editor queries are not in this release."
 
 license     = "Apache-2.0"
 

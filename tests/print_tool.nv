@@ -1,0 +1,15 @@
+// print_tool.nv — print the file named on the command line, parsed and
+// printed back, for looking at what the printer makes.
+//
+//   novo run tests/print_tool.nv -- FILE
+
+use std.fs
+use std.env
+use nsytoken
+use nsyparse
+use nsyprint
+
+fn main() [io, fs]
+    let args = env.args()
+    let src = nsytoken.source(fs.read(args[1]) ?? "")
+    print(nsyprint.to_source(src, nsyparse.parse(src).tree, nsyprint.canonical()))

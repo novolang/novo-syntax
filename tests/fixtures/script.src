@@ -1,0 +1,14 @@
+// Statements at the top level of a file: script mode.
+
+let greeting = "hello"
+var count = 0
+count += 1
+println(greeting)
+if count > 0
+    println("positive")
+for i in 0..3
+    count += i
+const LIMIT = 10
+
+fn main()
+    pass

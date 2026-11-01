@@ -649,7 +649,7 @@ Program 13
             Body expr
               Lit Int 6
       ExprStmt
-        Match 12
+        Match 13
           Var n
           Arm guard=0
             PLit -Int64 -9223372036854775808
@@ -699,6 +699,10 @@ Program 13
             PStruct Point 0 rest=0
             Body expr
               Lit Int 10
+          Arm guard=0
+            PStruct Point 0 rest=1
+            Body expr
+              Lit Int 12
           Arm guard=0
             PVar z
             Body expr

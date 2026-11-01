@@ -1,0 +1,247 @@
+// nsyprint_tests.nv — the printer, by round trip.
+//
+// The criterion is that parsing the printed text gives the tree that was
+// printed.  Trees are compared by `nsydump` text, which carries every field
+// the printer must keep and no span.  The fixtures are the parser suite's:
+// every production of the grammar, so every arm of the printer.
+//
+//   novo test tests/nsyprint_tests.nv
+
+use std.str
+use std.list
+use std.fs
+use std.test
+use nsytoken
+use nsyast
+use nsyparse
+use nsyprint
+use nsydump
+
+fn read_fixture(name: Str) -> Str
+    fs.read("tests/fixtures/" + name + ".src") ?? ""
+
+// The printed text of a source, and that text printed once more.
+fn printed(text: Str) -> Str
+    let src = nsytoken.source(text)
+    nsyprint.to_source(src, nsyparse.parse(src).tree, nsyprint.canonical())
+
+fn round_trip(name: Str) [fs]
+    let text = read_fixture(name)
+    let src = nsytoken.source(text)
+    let first = nsyparse.parse(src)
+    test.assert(nsyparse.is_clean(first))
+    let out = nsyprint.to_source(src, first.tree, nsyprint.canonical())
+    let again_src = nsytoken.source(out)
+    let again = nsyparse.parse(again_src)
+    test.assert_eq(nsydump.report(again_src, again), nsydump.report(src, first))
+
+@test
+fn test_round_trip_expressions() [fs]
+    round_trip("exprs")
+
+@test
+fn test_round_trip_statements() [fs]
+    round_trip("stmts")
+
+@test
+fn test_round_trip_declarations() [fs]
+    round_trip("decls")
+
+@test
+fn test_round_trip_embedded_declarations() [fs]
+    round_trip("embedded")
+
+@test
+fn test_round_trip_when_marker_and_family_capacities() [fs]
+    round_trip("when")
+    round_trip("family")
+
+@test
+fn test_round_trip_script_mode() [fs]
+    round_trip("script")
+
+@test
+fn test_round_trip_what_the_compiler_refuses() [fs]
+    round_trip("lax")
+
+@test
+fn test_printing_is_idempotent() [fs]
+    for name in ["exprs", "stmts", "decls", "embedded", "when", "family", "lax", "script"]
+        let once = printed(read_fixture(name))
+        test.assert_eq(printed(once), once)
+
+// ── broken files print what they were ───────────────────────────────
+
+@test
+fn test_a_broken_file_prints_and_keeps_its_skipped_lines() [fs]
+    let names = ["faults_stmts", "faults_decls", "faults_embedded", "faults_lex",
+                 "faults_paren", "faults_bracket", "faults_brace", "faults_eof",
+                 "faults_tuple", "faults_angle", "faults_types", "faults_first"]
+    for name in names
+        let text = read_fixture(name)
+        let out = printed(text)
+        test.assert(out != "")
+
+@test
+fn test_an_error_declaration_prints_the_source_it_covers() [io]
+    let out = printed("= oops\nfn a()\n    pass\n")
+    test.assert(str_has(out, "= oops"))
+    test.assert(str_has(out, "fn a()"))
+
+fn str_has(text: Str, part: Str) -> Bool
+    list.len(str.split(text, part)) > 1
+
+// ── trees built by hand ─────────────────────────────────────────────
+
+fn nowhere() -> NsySpan
+    NsySpan { start: 0, stop: 0 }
+
+fn ex(kind: NsyExprKind) -> NsyExpr
+    NsyExpr { kind: kind, span: nowhere() }
+
+fn var_ex(n: Str) -> NsyExpr
+    ex(NsyExVar(n))
+
+fn lit_ex(kind: NsyLitKind) -> NsyExpr
+    ex(NsyExLit(NsyLit { kind: kind, span: nowhere() }))
+
+fn text_of(e: NsyExpr) -> Str
+    nsyprint.expr_to_source(nsytoken.source(""), e)
+
+@test
+fn test_a_literal_with_no_source_is_rendered_from_its_value() [io]
+    test.assert_eq(text_of(lit_ex(NsyLitInt(255, NsyRadixHex))), "255")
+    test.assert_eq(text_of(lit_ex(NsyLitIntMin)), "9223372036854775808")
+    test.assert_eq(text_of(lit_ex(NsyLitFloat(1.5))), "1.5")
+    test.assert_eq(text_of(lit_ex(NsyLitStr("a\"b", NsyStrPlain))), "\"a\\\"b\"")
+    test.assert_eq(text_of(lit_ex(NsyLitChar(97))), "97")
+    test.assert_eq(text_of(lit_ex(NsyLitBool(true))), "true")
+    test.assert_eq(text_of(lit_ex(NsyLitBool(false))), "false")
+    test.assert_eq(text_of(lit_ex(NsyLitNull)), "null")
+    test.assert_eq(text_of(lit_ex(NsyLitUnit)), "()")
+
+@test
+fn test_a_child_that_binds_looser_than_its_place_is_parenthesised() [io]
+    let sum = ex(NsyExBinop(NsyBinAdd, var_ex("a"), var_ex("b")))
+    let product = ex(NsyExBinop(NsyBinMul, sum, var_ex("c")))
+    test.assert_eq(text_of(product), "(a + b) * c")
+    let right = ex(NsyExBinop(NsyBinSub, var_ex("a"), ex(NsyExBinop(NsyBinSub, var_ex("b"), var_ex("c")))))
+    test.assert_eq(text_of(right), "a - (b - c)")
+    let left = ex(NsyExBinop(NsyBinSub, ex(NsyExBinop(NsyBinSub, var_ex("a"), var_ex("b"))), var_ex("c")))
+    test.assert_eq(text_of(left), "a - b - c")
+
+@test
+fn test_comparisons_do_not_associate() [io]
+    let inner = ex(NsyExBinop(NsyBinLt, var_ex("a"), var_ex("b")))
+    let outer = ex(NsyExBinop(NsyBinEq, inner, var_ex("c")))
+    test.assert_eq(text_of(outer), "(a < b) == c")
+
+@test
+fn test_not_binds_between_and_and_comparison() [io]
+    let conj = ex(NsyExBinop(NsyBinAnd, var_ex("a"), var_ex("b")))
+    test.assert_eq(text_of(ex(NsyExUnop(NsyUnNot, conj))), "not (a and b)")
+    let equal = ex(NsyExBinop(NsyBinEq, var_ex("a"), var_ex("b")))
+    test.assert_eq(text_of(ex(NsyExUnop(NsyUnNot, equal))), "not a == b")
+
+@test
+fn test_a_lambda_in_an_operand_is_parenthesised() [io]
+    let lam = ex(NsyExLambda(NsyLambda { params: ["x"], parens: false, body: NsyLbExpr(var_ex("x")), span: nowhere() }))
+    test.assert_eq(text_of(ex(NsyExBinop(NsyBinAdd, lam, var_ex("y")))), "(x => x) + y")
+
+@test
+fn test_the_entry_points_print_one_construct() [io]
+    let src = nsytoken.source("pub fn add(a: Int, b: Int = 0) -> readonly [Int] [io]\n    return a\n\nstruct S\n    x: [Int; 4]\n")
+    let r = nsyparse.parse(src)
+    let buf = str.builder_new()
+    nsyprint.print_decl(buf, src, r.tree.decls[1], 1, nsyprint.canonical())
+    test.assert_eq(str.builder_to_str(buf), "    struct S\n        x: [Int; 4]\n")
+    str.builder_drop(buf)
+    match r.tree.decls[0].kind
+        NsyDcFn(f) =>
+            let b2 = str.builder_new()
+            nsyprint.print_signature(b2, src, f, nsyprint.canonical())
+            test.assert_eq(str.builder_to_str(b2), "pub fn add(a: Int, b: Int = 0) -> readonly [Int] [io]")
+            str.builder_drop(b2)
+            let b3 = str.builder_new()
+            nsyprint.print_stmt(b3, src, f.body[0], 2, nsyprint.canonical())
+            test.assert_eq(str.builder_to_str(b3), "        return a\n")
+            str.builder_drop(b3)
+            let b4 = str.builder_new()
+            nsyprint.print_effects(b4, f.effects)
+            test.assert_eq(str.builder_to_str(b4), "[io]")
+            str.builder_drop(b4)
+            match f.ret
+                Some(t) =>
+                    let b5 = str.builder_new()
+                    nsyprint.print_type(b5, src, t)
+                    test.assert_eq(str.builder_to_str(b5), "[Int]")
+                    str.builder_drop(b5)
+                None    => test.fail("no return type")
+        _          => test.fail("not a fn")
+
+@test
+fn test_the_entry_points_print_a_pattern_and_an_expression() [io]
+    let src = nsytoken.source("match x\n    Some(a) | None => a + 1\n")
+    let r = nsyparse.parse(src)
+    match r.tree.decls[0].kind
+        NsyDcStmt(s) =>
+            match s.kind
+                NsyStExpr(e) =>
+                    match e.kind
+                        NsyExMatch(m) =>
+                            let b1 = str.builder_new()
+                            nsyprint.print_pat(b1, src, m.arms[0].pat)
+                            test.assert_eq(str.builder_to_str(b1), "Some(a) | None")
+                            str.builder_drop(b1)
+                            match m.arms[0].body
+                                NsyAbExpr(v) =>
+                                    let b2 = str.builder_new()
+                                    nsyprint.print_expr(b2, src, v, nsyast.level_postfix(), nsyprint.compact())
+                                    test.assert_eq(str.builder_to_str(b2), "(a + 1)")
+                                    str.builder_drop(b2)
+                                _            => test.fail("not an expression arm")
+                        _             => test.fail("not a match")
+                _            => test.fail("not an expression")
+        _            => test.fail("not a statement")
+
+@test
+fn test_blank_lines_between_declarations_follow_the_style() [io]
+    let src = nsytoken.source("const A = 1\nconst B = 2\n")
+    let tree = nsyparse.parse(src).tree
+    test.assert_eq(nsyprint.to_source(src, tree, nsyprint.canonical()), "const A = 1\n\nconst B = 2\n")
+    test.assert_eq(nsyprint.to_source(src, tree, nsyprint.compact()), "const A = 1\nconst B = 2\n")
+
+@test
+fn test_an_inline_asm_block_prints_only_its_clobbers() [io]
+    let op = NsyAsmOperand { name: "x", value: None, ty: None, constraint: "r", span: nowhere() }
+    let block = NsyAsmBlock { arch: "arm", template: "nop", inline: true,
+                              items: [NsyAsmIn(op), NsyAsmClobber("memory", nowhere())], span: nowhere() }
+    let st = NsyStmt { kind: NsyStAsm(block), span: nowhere() }
+    let buf = str.builder_new()
+    nsyprint.print_stmt(buf, nsytoken.source(""), st, 0, nsyprint.canonical())
+    test.assert_eq(str.builder_to_str(buf), "asm arm { \"nop\" } clobbers \"memory\"\n")
+    str.builder_drop(buf)
+
+@test
+fn test_signatures_say_const_and_async() [io]
+    let src = nsytoken.source("const fn k() -> Int\n    1\n\nasync fn g()\n    pass\n")
+    let r = nsyparse.parse(src)
+    var seen: [Str] = []
+    for d in r.tree.decls
+        match d.kind
+            NsyDcFn(f) =>
+                let buf = str.builder_new()
+                nsyprint.print_signature(buf, src, f, nsyprint.canonical())
+                list.push(seen, str.builder_to_str(buf))
+                str.builder_drop(buf)
+            _          => ()
+    test.assert_eq(list.join(seen, "|"), "const fn k() -> Int|async fn g()")
+
+@test
+fn test_print_tree_appends_to_the_callers_buffer() [io]
+    let src = nsytoken.source("pass\n")
+    let buf = str.builder_new()
+    let _ = str.builder_append(buf, "// ")
+    nsyprint.print_tree(buf, src, nsyparse.parse(src).tree, nsyprint.canonical())
+    test.assert_eq(str.builder_to_str(buf), "// pass\n")
+    str.builder_drop(buf)

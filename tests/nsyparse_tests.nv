@@ -44,6 +44,10 @@ fn test_fixture_embedded_declarations() [fs]
     check_fixture("embedded")
 
 @test
+fn test_fixture_script_mode() [fs]
+    check_fixture("script")
+
+@test
 fn test_fixture_when_marker() [fs]
     check_fixture("when")
 
@@ -69,7 +73,7 @@ fn test_fixtures_with_faults() [fs]
 
 @test
 fn test_clean_fixtures_have_no_fault() [fs]
-    for name in ["exprs", "stmts", "decls", "embedded", "when", "family"]
+    for name in ["exprs", "stmts", "decls", "embedded", "when", "family", "script"]
         let src = nsytoken.source(read_fixture(name, "src"))
         test.assert(nsyparse.is_clean(nsyparse.parse(src)))
 
