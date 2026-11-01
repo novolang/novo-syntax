@@ -25,8 +25,9 @@
 // no walker at all.  Adding a node kind to `nsyast` is a compile error at
 // this one site.
 //
-// NOT HERE: the rewriter that maps a tree, and the functions that list a
-// node's children.  The walker is the way to traverse.
+// Below the walkers are the functions that list a node's children as data,
+// for the consumer that drives its own loop, and the rewriter that maps a
+// tree.
 
 use nsytoken
 use nsyast
@@ -678,3 +679,702 @@ pub fn walk_decl<V: NsyVisitor[e]>(var v: V, decl: NsyDecl) [e]
         NsyDcStmt(s)           => walk_stmt(var v, s)
         NsyDcError             => ()
     v.leave_decl(decl)
+
+// ── the structure, as data ──────────────────────────────────────────
+//
+// The walkers above are the way to traverse the tree.  These three are for
+// the consumer that wants to drive its own loop: a query that descends only
+// one branch, an editor's "expand selection", a breadth-first search.  They
+// allocate a list per call, which is why they are not what the walkers are
+// built on.
+
+fn push_opt(var out: [NsyExpr], x: ?NsyExpr)
+    match x
+        Some(y) => list.push(out, y)
+        None    => ()
+
+fn push_cond(var out: [NsyExpr], c: NsyCondition)
+    match c
+        NsyCondExpr(x)         => list.push(out, x)
+        NsyCondBind(isv, p, s) => list.push(out, s)
+
+// The expression children of an expression, in source order.
+//
+// An optional child that the source left out is not listed.  A slice
+// answers its receiver and the bounds it has, so `a[:]` has one child and
+// `a[1::2]` has three.  The statements of a block (a lambda's, a `loop`'s,
+// an `if` branch's) are not expressions and are not listed; `stmt_children`
+// has them.
+//
+// ```novo
+// use nsytoken
+// use nsyparse
+// use nsyvisit
+//
+// fn main() [io]
+//     let src = nsytoken.source("a + b")
+//     let e = nsyparse.parse_expr(src, nsylex.lex(src)).expr
+//     println("${list.len(nsyvisit.expr_children(e))}")
+// ```
+pub fn expr_children(value: NsyExpr) -> [NsyExpr]
+    var out: [NsyExpr] = []
+    match value.kind
+        NsyExLit(l)               => ()
+        NsyExVar(n)               => ()
+        NsyExCall(c, args)        =>
+            list.push(out, c)
+            for a in args
+                list.push(out, a.value)
+        NsyExField(r, n)          => list.push(out, r)
+        NsyExSafeField(r, n)      => list.push(out, r)
+        NsyExIndex(r, i)          =>
+            list.push(out, r)
+            list.push(out, i)
+        NsyExSlice(r, lo, hi, st) =>
+            list.push(out, r)
+            push_opt(var out, lo)
+            push_opt(var out, hi)
+            push_opt(var out, st)
+        NsyExBinop(op, l, r)      =>
+            list.push(out, l)
+            list.push(out, r)
+        NsyExUnop(op, x)          => list.push(out, x)
+        NsyExPipe(l, r)           =>
+            list.push(out, l)
+            list.push(out, r)
+        NsyExNullCoalesce(l, r)   =>
+            list.push(out, l)
+            list.push(out, r)
+        NsyExBang(x)              => list.push(out, x)
+        NsyExTuple(ps)            =>
+            out = list.concat(out, ps)
+        NsyExList(ps)             =>
+            out = list.concat(out, ps)
+        NsyExSplice(x)            => list.push(out, x)
+        NsyExStruct(n, fs)        =>
+            for f in fs
+                list.push(out, f.value)
+        NsyExLambda(lam)          =>
+            match lam.body
+                NsyLbExpr(x)  => list.push(out, x)
+                NsyLbBlock(b) => ()
+        NsyExTernary(t)           =>
+            list.push(out, t.cond)
+            list.push(out, t.then_value)
+            for a in t.elifs
+                list.push(out, a.cond)
+                list.push(out, a.value)
+            list.push(out, t.else_value)
+        NsyExIf(n)                =>
+            push_cond(var out, n.cond)
+            for b in n.branches
+                match b.cond
+                    Some(c) => push_cond(var out, c)
+                    None    => ()
+        NsyExMatch(n)             =>
+            list.push(out, n.subject)
+            for a in n.arms
+                push_opt(var out, a.guard)
+                match a.body
+                    NsyAbExpr(x)  => list.push(out, x)
+                    NsyAbBlock(b) => ()
+                    NsyAbStmt(st) => ()
+        NsyExAwait(x)             => list.push(out, x)
+        NsyExLoop(b)              => ()
+        NsyExCast(x, t)           => list.push(out, x)
+        NsyExInterp(parts, form)  =>
+            for q in parts
+                match q
+                    NsyIpLit(t, sp)       => ()
+                    NsyIpExpr(x, fmt, sp) => list.push(out, x)
+        NsyExListComp(c)          =>
+            list.push(out, c.elem)
+            list.push(out, c.source)
+            push_opt(var out, c.filter)
+        NsyExParen(x)             => list.push(out, x)
+        NsyExError                => ()
+    out
+
+// The blocks an expression holds directly: a lambda's, a `loop`'s, the
+// branches of an `if` and the arms of a `match`.
+fn expr_blocks(value: NsyExpr) -> [NsyStmt]
+    var out: [NsyStmt] = []
+    match value.kind
+        NsyExLambda(lam) =>
+            match lam.body
+                NsyLbExpr(x)  => ()
+                NsyLbBlock(b) =>
+                    out = list.concat(out, b)
+        NsyExIf(n)       =>
+            out = list.concat(out, n.then_body)
+            for b in n.branches
+                out = list.concat(out, b.body)
+        NsyExMatch(n)    =>
+            for a in n.arms
+                match a.body
+                    NsyAbExpr(x)  => ()
+                    NsyAbBlock(b) =>
+                        out = list.concat(out, b)
+                    NsyAbStmt(st) => list.push(out, st)
+        NsyExLoop(b)     =>
+            out = list.concat(out, b)
+        _                => ()
+    out
+
+// The statement children of a statement, in source order: the statements
+// of the blocks it holds directly.  A nested declaration's body is
+// included, since a `fn` written inside a body is still part of the file.
+pub fn stmt_children(stmt: NsyStmt) -> [NsyStmt]
+    match stmt.kind
+        NsyStFor(b, t, src, bd)        => bd[:]
+        NsyStWhile(c, bd)              => bd[:]
+        NsyStLetElse(isv, p, x, b, il) => b[:]
+        NsyStSystem(bd)                => bd[:]
+        NsyStWrapping(bd)              => bd[:]
+        NsyStDischarge(eff, bd)        => bd[:]
+        NsyStDecl(d)                   => decl_bodies(d)
+        NsyStExpr(x)                   => expr_blocks(x)
+        _                              => []
+
+// The statements a declaration contains at its top level: a function's
+// body, the bodies of an impl's methods one after another, a trait's
+// default bodies.  Empty for the declarations that have none.
+pub fn decl_bodies(decl: NsyDecl) -> [NsyStmt]
+    var out: [NsyStmt] = []
+    match decl.kind
+        NsyDcFn(f)    =>
+            out = list.concat(out, f.body)
+        NsyDcImpl(im) =>
+            for f in im.fns
+                out = list.concat(out, f.body)
+        NsyDcTrait(t) =>
+            for m in t.members
+                match m
+                    NsyTmSig(g)     => ()
+                    NsyTmDefault(f) =>
+                        out = list.concat(out, f.body)
+        NsyDcStmt(s)  => list.push(out, s)
+        _             => ()
+    out
+
+// ── rewriting ───────────────────────────────────────────────────────
+
+// The transform counterpart of `NsyVisitor`.
+//
+// SEPARATE FROM THE VISITOR, because the two disagree about what comes back
+// out of them, and merging the pair would make every analysis rebuild a tree
+// it did not change.  An analysis iterates; a lint's autofix and a macro
+// expansion map.
+//
+// Each method answers the node to put in place of the one it was given.  The
+// default answers the node unchanged, but the walk still descends into it,
+// so an impl that rewrites only `NsyExBinop` still gets every binop in the
+// file, including the ones nested inside statements and annotations it never
+// mentioned.
+//
+// POST-ORDER: children are rewritten before the parent is offered, so a rule
+// that matches on a child sees the rewritten one.  A rule that needs the
+// original has its own node's `span` and the source.
+//
+// WHAT IS REBUILT.  Declarations, statements, expressions, patterns and
+// written types.  The embedded declarations (`register`, `memory_map`, `bsp`
+// and the others) hold literals and words and no expressions, so they are
+// passed through as they are.  Every rebuilt node keeps its span.
+pub trait NsyRewriter[e]
+    // A declaration, after its children.
+    fn rewrite_decl(var self, decl: NsyDecl) -> NsyDecl [e]
+        decl
+
+    // A statement, after its children.
+    fn rewrite_stmt(var self, stmt: NsyStmt) -> NsyStmt [e]
+        stmt
+
+    // An expression, after its children.
+    fn rewrite_expr(var self, value: NsyExpr) -> NsyExpr [e]
+        value
+
+    // A pattern, after its children.
+    fn rewrite_pat(var self, pat: NsyPat) -> NsyPat [e]
+        pat
+
+    // A written type, after its children.
+    fn rewrite_type(var self, ty: NsyType) -> NsyType [e]
+        ty
+
+// The loops below are loops and not `list.map` because the rewriter is
+// threaded through them as `var`, and a closure cannot capture a `var`.
+
+fn rw_types<R: NsyRewriter[e]>(var r: R, xs: [NsyType]) -> [NsyType] [e]
+    var out: [NsyType] = []
+    for x in xs
+        let y = rewrite_type(var r, x)
+        list.push(out, y)
+    out
+
+fn rw_opt_type<R: NsyRewriter[e]>(var r: R, x: ?NsyType) -> ?NsyType [e]
+    match x
+        Some(t) => Some(rewrite_type(var r, t))
+        None    => None
+
+fn rw_pats<R: NsyRewriter[e]>(var r: R, xs: [NsyPat]) -> [NsyPat] [e]
+    var out: [NsyPat] = []
+    for x in xs
+        let y = rewrite_pat(var r, x)
+        list.push(out, y)
+    out
+
+fn rw_exprs<R: NsyRewriter[e]>(var r: R, xs: [NsyExpr]) -> [NsyExpr] [e]
+    var out: [NsyExpr] = []
+    for x in xs
+        let y = rewrite_expr(var r, x)
+        list.push(out, y)
+    out
+
+fn rw_opt_expr<R: NsyRewriter[e]>(var r: R, x: ?NsyExpr) -> ?NsyExpr [e]
+    match x
+        Some(y) => Some(rewrite_expr(var r, y))
+        None    => None
+
+// Rewrite one written type and everything under it.
+pub fn rewrite_type<R: NsyRewriter[e]>(var r: R, ty: NsyType) -> NsyType [e]
+    let kind = match ty.kind
+        NsyTyName(n)              => NsyTyName(n)
+        NsyTyList(x)              => NsyTyList(rewrite_type(var r, x))
+        NsyTyArray(x, len)        => NsyTyArray(rewrite_type(var r, x), len)
+        NsyTyTuple(ps)            => NsyTyTuple(rw_types(var r, ps))
+        NsyTyOpt(x)               => NsyTyOpt(rewrite_type(var r, x))
+        NsyTyGeneric(n, args)     => NsyTyGeneric(n, rw_types(var r, args))
+        NsyTyFamily(h, args, cap) => NsyTyFamily(h, rw_types(var r, args), rewrite_expr(var r, cap))
+        NsyTyFn(ps, ret, eff)     => NsyTyFn(rw_types(var r, ps), rewrite_type(var r, ret), eff)
+        NsyTyWeak(x)              => NsyTyWeak(rewrite_type(var r, x))
+        NsyTyDyn(x)               => NsyTyDyn(rewrite_type(var r, x))
+        NsyTyPtr(x, c)            => NsyTyPtr(rewrite_type(var r, x), c)
+        NsyTyParen(x)             => NsyTyParen(rewrite_type(var r, x))
+        NsyTyError                => NsyTyError
+    r.rewrite_type(NsyType { kind: kind, span: ty.span })
+
+// Rewrite one pattern and everything under it.
+pub fn rewrite_pat<R: NsyRewriter[e]>(var r: R, pat: NsyPat) -> NsyPat [e]
+    let kind = match pat.kind
+        NsyPaWild                       => NsyPaWild
+        NsyPaLit(l, neg)                => NsyPaLit(l, neg)
+        NsyPaVar(n)                     => NsyPaVar(n)
+        NsyPaEnum(n, args, parens)      => NsyPaEnum(n, rw_pats(var r, args), parens)
+        NsyPaStruct(n, fs, rest)        => NsyPaStruct(n, rw_field_pats(var r, fs), rest)
+        NsyPaRange(lo, ln, hi, hn, inc) => NsyPaRange(lo, ln, hi, hn, inc)
+        NsyPaTuple(ps)                  => NsyPaTuple(rw_pats(var r, ps))
+        NsyPaList(ps)                   => NsyPaList(rw_pats(var r, ps))
+        NsyPaAs(q, n)                   => NsyPaAs(rewrite_pat(var r, q), n)
+        NsyPaOr(ps)                     => NsyPaOr(rw_pats(var r, ps))
+        NsyPaCons(hs, rest)             => NsyPaCons(rw_pats(var r, hs), rest)
+        NsyPaError                      => NsyPaError
+    r.rewrite_pat(NsyPat { kind: kind, span: pat.span })
+
+fn rw_field_pats<R: NsyRewriter[e]>(var r: R, fs: [NsyFieldPat]) -> [NsyFieldPat] [e]
+    var out: [NsyFieldPat] = []
+    for f in fs
+        var inner: ?NsyPat = None
+        match f.pat
+            Some(q) =>
+                inner = Some(rewrite_pat(var r, q))
+            None    => ()
+        list.push(out, NsyFieldPat { name: f.name, pat: inner, span: f.span })
+    out
+
+fn rw_args<R: NsyRewriter[e]>(var r: R, args: [NsyCallArg]) -> [NsyCallArg] [e]
+    var out: [NsyCallArg] = []
+    for a in args
+        let v = rewrite_expr(var r, a.value)
+        list.push(out, NsyCallArg { label: a.label, is_var: a.is_var, value: v, span: a.span })
+    out
+
+fn rw_cond<R: NsyRewriter[e]>(var r: R, c: NsyCondition) -> NsyCondition [e]
+    match c
+        NsyCondExpr(x)         => NsyCondExpr(rewrite_expr(var r, x))
+        NsyCondBind(isv, p, s) =>
+            let subject = rewrite_expr(var r, s)
+            NsyCondBind(isv, rewrite_pat(var r, p), subject)
+
+fn rw_opt_cond<R: NsyRewriter[e]>(var r: R, c: ?NsyCondition) -> ?NsyCondition [e]
+    match c
+        Some(x) => Some(rw_cond(var r, x))
+        None    => None
+
+fn rw_lambda<R: NsyRewriter[e]>(var r: R, lam: NsyLambda) -> NsyLambda [e]
+    var body = lam.body
+    match lam.body
+        NsyLbExpr(x)  =>
+            body = NsyLbExpr(rewrite_expr(var r, x))
+        NsyLbBlock(b) =>
+            body = NsyLbBlock(rewrite_stmts(var r, b))
+    NsyLambda { params: lam.params, parens: lam.parens, body: body, span: lam.span }
+
+fn rw_if<R: NsyRewriter[e]>(var r: R, n: NsyIf) -> NsyIf [e]
+    let cond = rw_cond(var r, n.cond)
+    let then_body = rewrite_stmts(var r, n.then_body)
+    var branches: [NsyBranch] = []
+    for b in n.branches
+        let c = rw_opt_cond(var r, b.cond)
+        let body = rewrite_stmts(var r, b.body)
+        list.push(branches, NsyBranch { cond: c, elif_word: b.elif_word, body: body, span: b.span })
+    NsyIf { cond: cond, then_body: then_body, branches: branches, span: n.span }
+
+fn rw_match<R: NsyRewriter[e]>(var r: R, n: NsyMatch) -> NsyMatch [e]
+    let subject = rewrite_expr(var r, n.subject)
+    var arms: [NsyMatchArm] = []
+    for a in n.arms
+        let pat = rewrite_pat(var r, a.pat)
+        let guard = rw_opt_expr(var r, a.guard)
+        var body = a.body
+        match a.body
+            NsyAbExpr(x)  =>
+                body = NsyAbExpr(rewrite_expr(var r, x))
+            NsyAbBlock(b) =>
+                body = NsyAbBlock(rewrite_stmts(var r, b))
+            NsyAbStmt(s)  =>
+                body = NsyAbStmt(rewrite_stmt(var r, s))
+        list.push(arms, NsyMatchArm { pat: pat, guard: guard, body: body, span: a.span })
+    NsyMatch { subject: subject, arms: arms, span: n.span }
+
+fn rw_ternary<R: NsyRewriter[e]>(var r: R, t: NsyTernary) -> NsyTernary [e]
+    let cond = rewrite_expr(var r, t.cond)
+    let then_value = rewrite_expr(var r, t.then_value)
+    var elifs: [NsyTernaryArm] = []
+    for a in t.elifs
+        let c = rewrite_expr(var r, a.cond)
+        let v = rewrite_expr(var r, a.value)
+        list.push(elifs, NsyTernaryArm { cond: c, value: v, span: a.span })
+    let else_value = rewrite_expr(var r, t.else_value)
+    NsyTernary { cond: cond,
+        then_value: then_value,
+        elifs: elifs,
+        else_value: else_value,
+        span: t.span }
+
+fn rw_parts<R: NsyRewriter[e]>(var r: R, parts: [NsyInterpPart]) -> [NsyInterpPart] [e]
+    var out: [NsyInterpPart] = []
+    for q in parts
+        match q
+            NsyIpLit(t, sp)       => list.push(out, q)
+            NsyIpExpr(x, fmt, sp) =>
+                let y = rewrite_expr(var r, x)
+                list.push(out, NsyIpExpr(y, fmt, sp))
+    out
+
+fn rw_comp<R: NsyRewriter[e]>(var r: R, c: NsyListComp) -> NsyListComp [e]
+    let source = rewrite_expr(var r, c.source)
+    let binder = rewrite_pat(var r, c.binder)
+    let elem = rewrite_expr(var r, c.elem)
+    let filter = rw_opt_expr(var r, c.filter)
+    NsyListComp { elem: elem, binder: binder, source: source, filter: filter, span: c.span }
+
+fn rw_fields<R: NsyRewriter[e]>(var r: R, fs: [NsyFieldInit]) -> [NsyFieldInit] [e]
+    var out: [NsyFieldInit] = []
+    for f in fs
+        let v = rewrite_expr(var r, f.value)
+        list.push(out, NsyFieldInit { name: f.name, value: v, span: f.span })
+    out
+
+// Rewrite one expression and everything under it.
+pub fn rewrite_expr<R: NsyRewriter[e]>(var r: R, value: NsyExpr) -> NsyExpr [e]
+    let kind = match value.kind
+        NsyExLit(l)                => NsyExLit(l)
+        NsyExVar(n)                => NsyExVar(n)
+        NsyExCall(c, args)         =>
+            let callee = rewrite_expr(var r, c)
+            NsyExCall(callee, rw_args(var r, args))
+        NsyExField(rc, n)          => NsyExField(rewrite_expr(var r, rc), n)
+        NsyExSafeField(rc, n)      => NsyExSafeField(rewrite_expr(var r, rc), n)
+        NsyExIndex(rc, i)          =>
+            let recv = rewrite_expr(var r, rc)
+            NsyExIndex(recv, rewrite_expr(var r, i))
+        NsyExSlice(rc, lo, hi, st) =>
+            let recv = rewrite_expr(var r, rc)
+            let a = rw_opt_expr(var r, lo)
+            let b = rw_opt_expr(var r, hi)
+            NsyExSlice(recv, a, b, rw_opt_expr(var r, st))
+        NsyExBinop(op, l, rt)      =>
+            let left = rewrite_expr(var r, l)
+            NsyExBinop(op, left, rewrite_expr(var r, rt))
+        NsyExUnop(op, x)           => NsyExUnop(op, rewrite_expr(var r, x))
+        NsyExPipe(l, rt)           =>
+            let left = rewrite_expr(var r, l)
+            NsyExPipe(left, rewrite_expr(var r, rt))
+        NsyExNullCoalesce(l, rt)   =>
+            let left = rewrite_expr(var r, l)
+            NsyExNullCoalesce(left, rewrite_expr(var r, rt))
+        NsyExBang(x)               => NsyExBang(rewrite_expr(var r, x))
+        NsyExTuple(ps)             => NsyExTuple(rw_exprs(var r, ps))
+        NsyExList(ps)              => NsyExList(rw_exprs(var r, ps))
+        NsyExSplice(x)             => NsyExSplice(rewrite_expr(var r, x))
+        NsyExStruct(n, fs)         => NsyExStruct(n, rw_fields(var r, fs))
+        NsyExLambda(lam)           => NsyExLambda(rw_lambda(var r, lam))
+        NsyExTernary(t)            => NsyExTernary(rw_ternary(var r, t))
+        NsyExIf(n)                 => NsyExIf(rw_if(var r, n))
+        NsyExMatch(n)              => NsyExMatch(rw_match(var r, n))
+        NsyExAwait(x)              => NsyExAwait(rewrite_expr(var r, x))
+        NsyExLoop(b)               => NsyExLoop(rewrite_stmts(var r, b))
+        NsyExCast(x, t)            =>
+            let inner = rewrite_expr(var r, x)
+            NsyExCast(inner, rewrite_type(var r, t))
+        NsyExInterp(parts, form)   => NsyExInterp(rw_parts(var r, parts), form)
+        NsyExListComp(c)           => NsyExListComp(rw_comp(var r, c))
+        NsyExParen(x)              => NsyExParen(rewrite_expr(var r, x))
+        NsyExError                 => NsyExError
+    r.rewrite_expr(NsyExpr { kind: kind, span: value.span })
+
+// Rewrite a block of statements.
+pub fn rewrite_stmts<R: NsyRewriter[e]>(var r: R, body: [NsyStmt]) -> [NsyStmt] [e]
+    var out: [NsyStmt] = []
+    for s in body
+        let t = rewrite_stmt(var r, s)
+        list.push(out, t)
+    out
+
+fn rw_asm<R: NsyRewriter[e]>(var r: R, a: NsyAsmBlock) -> NsyAsmBlock [e]
+    var items: [NsyAsmItem] = []
+    for it in a.items
+        match it
+            NsyAsmIn(op)         => list.push(items, NsyAsmIn(rw_operand(var r, op)))
+            NsyAsmOut(op)        => list.push(items, NsyAsmOut(rw_operand(var r, op)))
+            NsyAsmClobber(t, sp) => list.push(items, it)
+    NsyAsmBlock { arch: a.arch, template: a.template, inline: a.inline, items: items, span: a.span }
+
+fn rw_operand<R: NsyRewriter[e]>(var r: R, op: NsyAsmOperand) -> NsyAsmOperand [e]
+    let value = rw_opt_expr(var r, op.value)
+    let ty = rw_opt_type(var r, op.ty)
+    NsyAsmOperand { name: op.name, value: value, ty: ty, constraint: op.constraint, span: op.span }
+
+// Rewrite one statement and everything under it.
+pub fn rewrite_stmt<R: NsyRewriter[e]>(var r: R, stmt: NsyStmt) -> NsyStmt [e]
+    let kind = match stmt.kind
+        NsyStLet(n, m, t, x)           =>
+            let ty = rw_opt_type(var r, t)
+            NsyStLet(n, m, ty, rewrite_expr(var r, x))
+        NsyStVar(n, t, x)              =>
+            let ty = rw_opt_type(var r, t)
+            NsyStVar(n, ty, rewrite_expr(var r, x))
+        NsyStLetTuple(isv, ps, x)      =>
+            let pats = rw_pats(var r, ps)
+            NsyStLetTuple(isv, pats, rewrite_expr(var r, x))
+        NsyStLetElse(isv, p, x, b, il) =>
+            let pat = rewrite_pat(var r, p)
+            let value = rewrite_expr(var r, x)
+            NsyStLetElse(isv, pat, value, rewrite_stmts(var r, b), il)
+        NsyStAssign(t, op, x)          =>
+            let target = rewrite_expr(var r, t)
+            NsyStAssign(target, op, rewrite_expr(var r, x))
+        NsyStExpr(x)                   => NsyStExpr(rewrite_expr(var r, x))
+        NsyStFor(b, t, src, bd)        =>
+            let binder = rewrite_pat(var r, b)
+            let ty = rw_opt_type(var r, t)
+            let source = rewrite_expr(var r, src)
+            NsyStFor(binder, ty, source, rewrite_stmts(var r, bd))
+        NsyStWhile(c, bd)              =>
+            let cond = rewrite_expr(var r, c)
+            NsyStWhile(cond, rewrite_stmts(var r, bd))
+        NsyStReturn(x)                 => NsyStReturn(rw_opt_expr(var r, x))
+        NsyStBreak(x)                  => NsyStBreak(rw_opt_expr(var r, x))
+        NsyStContinue                  => NsyStContinue
+        NsyStDecl(d)                   => NsyStDecl(rewrite_decl(var r, d))
+        NsyStPass                      => NsyStPass
+        NsyStSystem(bd)                => NsyStSystem(rewrite_stmts(var r, bd))
+        NsyStWrapping(bd)              => NsyStWrapping(rewrite_stmts(var r, bd))
+        NsyStAsm(a)                    => NsyStAsm(rw_asm(var r, a))
+        NsyStDischarge(eff, bd)        => NsyStDischarge(eff, rewrite_stmts(var r, bd))
+        NsyStError                     => NsyStError
+    r.rewrite_stmt(NsyStmt { kind: kind, span: stmt.span })
+
+fn rw_params<R: NsyRewriter[e]>(var r: R, ps: [NsyParam]) -> [NsyParam] [e]
+    var out: [NsyParam] = []
+    for q in ps
+        let ty = rw_opt_type(var r, q.ty)
+        let default = rw_opt_expr(var r, q.default)
+        list.push(out, NsyParam { mode: q.mode, name: q.name, ty: ty, default: default, span: q.span })
+    out
+
+fn rw_fn<R: NsyRewriter[e]>(var r: R, f: NsyFn) -> NsyFn [e]
+    let params = rw_params(var r, f.params)
+    let ret = rw_opt_type(var r, f.ret)
+    let body = rewrite_stmts(var r, f.body)
+    NsyFn { annots: f.annots, is_pub: f.is_pub, is_async: f.is_async, is_const: f.is_const, name: f.name,
+            tparams: f.tparams, params: params, ret: ret, ret_readonly: f.ret_readonly, effects: f.effects,
+            has_body: f.has_body, body: body, span: f.span }
+
+fn rw_variant_fields<R: NsyRewriter[e]>(var r: R, fs: [NsyVariantField]) -> [NsyVariantField] [e]
+    var out: [NsyVariantField] = []
+    for f in fs
+        let ty = rewrite_type(var r, f.ty)
+        list.push(out, NsyVariantField { name: f.name, ty: ty, span: f.span })
+    out
+
+fn rw_variants<R: NsyRewriter[e]>(var r: R, vs: [NsyVariant]) -> [NsyVariant] [e]
+    var out: [NsyVariant] = []
+    for v in vs
+        let fields = rw_variant_fields(var r, v.fields)
+        list.push(out, NsyVariant { name: v.name, fields: fields, span: v.span })
+    out
+
+fn rw_error_variants<R: NsyRewriter[e]>(var r: R, vs: [NsyErrorVariant]) -> [NsyErrorVariant] [e]
+    var out: [NsyErrorVariant] = []
+    for v in vs
+        let fields = rw_variant_fields(var r, v.fields)
+        list.push(out, NsyErrorVariant { name: v.name, fields: fields, code: v.code, span: v.span })
+    out
+
+fn rw_assoc_types<R: NsyRewriter[e]>(var r: R, xs: [NsyAssocType]) -> [NsyAssocType] [e]
+    var out: [NsyAssocType] = []
+    for a in xs
+        let d = rw_opt_type(var r, a.default)
+        list.push(out, NsyAssocType { name: a.name, default: d, span: a.span })
+    out
+
+fn rw_assoc_binds<R: NsyRewriter[e]>(var r: R, xs: [NsyAssocBind]) -> [NsyAssocBind] [e]
+    var out: [NsyAssocBind] = []
+    for a in xs
+        let t = rewrite_type(var r, a.ty)
+        list.push(out, NsyAssocBind { name: a.name, ty: t, span: a.span })
+    out
+
+fn rw_struct<R: NsyRewriter[e]>(var r: R, s: NsyStruct) -> NsyStruct [e]
+    var fields: [NsyField] = []
+    for f in s.fields
+        let ty = rewrite_type(var r, f.ty)
+        let default = rw_opt_expr(var r, f.default)
+        list.push(fields, NsyField { annots: f.annots,
+            is_mut: f.is_mut,
+            name: f.name,
+            ty: ty,
+            default: default,
+            span: f.span })
+    NsyStruct { annots: s.annots,
+        is_pub: s.is_pub,
+        name: s.name,
+        tparams: s.tparams,
+        fields: fields,
+        span: s.span }
+
+fn rw_trait<R: NsyRewriter[e]>(var r: R, t: NsyTrait) -> NsyTrait [e]
+    var members: [NsyTraitMember] = []
+    for m in t.members
+        match m
+            NsyTmSig(g)     =>
+                let params = rw_params(var r, g.params)
+                let ret = rw_opt_type(var r, g.ret)
+                list.push(members, NsyTmSig(NsyFnSig { is_async: g.is_async, name: g.name, tparams: g.tparams, params: params,
+                                                       ret: ret, ret_readonly: g.ret_readonly, effects: g.effects, span: g.span }))
+            NsyTmDefault(f) => list.push(members, NsyTmDefault(rw_fn(var r, f)))
+    NsyTrait { annots: t.annots, is_pub: t.is_pub, name: t.name, tparams: t.tparams, effect_params: t.effect_params,
+               bounds: t.bounds, assoc_types: rw_assoc_types(var r, t.assoc_types), members: members, span: t.span }
+
+fn rw_impl<R: NsyRewriter[e]>(var r: R, im: NsyImpl) -> NsyImpl [e]
+    let target = rewrite_type(var r, im.target)
+    let args = rw_types(var r, im.trait_args)
+    var fns: [NsyFn] = []
+    for f in im.fns
+        let g = rw_fn(var r, f)
+        list.push(fns, g)
+    NsyImpl { trait_name: im.trait_name, trait_args: args, effects: im.effects, target: target,
+              assoc_types: rw_assoc_binds(var r, im.assoc_types), fns: fns, pass_body: im.pass_body, span: im.span }
+
+fn rw_machine<R: NsyRewriter[e]>(var r: R, m: NsyStateMachine) -> NsyStateMachine [e]
+    var transitions: [NsyTransition] = []
+    for t in m.transitions
+        let sp = rewrite_pat(var r, t.state_pat)
+        let ep = rewrite_pat(var r, t.event_pat)
+        let guard = rw_opt_expr(var r, t.guard)
+        let target = rewrite_expr(var r, t.target)
+        list.push(transitions,
+            NsyTransition { state_pat: sp, event_pat: ep, guard: guard, target: target, span: t.span })
+    NsyStateMachine { name: m.name, states: rw_variants(var r, m.states), events: rw_variants(var r, m.events),
+                     transitions: transitions, span: m.span }
+
+fn rw_prompt<R: NsyRewriter[e]>(var r: R, p: NsyPrompt) -> NsyPrompt [e]
+    let params = rw_params(var r, p.params)
+    var items: [NsyPromptItem] = []
+    for it in p.items
+        match it.kind
+            NsyPiAppend(t)      => list.push(items, it)
+            NsyPiOverride(n, x) =>
+                let v = rewrite_expr(var r, x)
+                list.push(items, NsyPromptItem { kind: NsyPiOverride(n, v), span: it.span })
+    NsyPrompt { name: p.name,
+        params: params,
+        body: p.body,
+        base: p.base,
+        items: items,
+        span: p.span }
+
+// Rewrite one declaration and everything under it.
+pub fn rewrite_decl<R: NsyRewriter[e]>(var r: R, decl: NsyDecl) -> NsyDecl [e]
+    let kind = match decl.kind
+        NsyDcFn(f)             => NsyDcFn(rw_fn(var r, f))
+        NsyDcStruct(s)         => NsyDcStruct(rw_struct(var r, s))
+        NsyDcEnum(en)          =>
+            let variants = rw_variants(var r, en.variants)
+            NsyDcEnum(NsyEnum { annots: en.annots, is_pub: en.is_pub, name: en.name, tparams: en.tparams,
+                                variants: variants, span: en.span })
+        NsyDcErrorKind(ek)     => NsyDcErrorKind(NsyErrorKind { name: ek.name,
+            variants: rw_error_variants(var r, ek.variants),
+            span: ek.span })
+        NsyDcStateMachine(m)   => NsyDcStateMachine(rw_machine(var r, m))
+        NsyDcRegister(rg)      => NsyDcRegister(rg)
+        NsyDcPeripheral(p)     => NsyDcPeripheral(p)
+        NsyDcPeripheralType(p) => NsyDcPeripheralType(p)
+        NsyDcMemoryMap(m)      => NsyDcMemoryMap(m)
+        NsyDcVectorTable(vt)   => NsyDcVectorTable(vt)
+        NsyDcBsp(b)            => NsyDcBsp(b)
+        NsyDcTrait(t)          => NsyDcTrait(rw_trait(var r, t))
+        NsyDcImpl(im)          => NsyDcImpl(rw_impl(var r, im))
+        NsyDcUse(u)            => NsyDcUse(u)
+        NsyDcPrompt(p)         => NsyDcPrompt(rw_prompt(var r, p))
+        NsyDcAlias(a)          =>
+            let ty = rewrite_type(var r, a.ty)
+            NsyDcAlias(NsyAlias { annots: a.annots,
+                is_pub: a.is_pub,
+                name: a.name,
+                tparams: a.tparams,
+                ty: ty,
+                span: a.span })
+        NsyDcFrame(f)          => NsyDcFrame(f)
+        NsyDcConst(c)          =>
+            let ty = rw_opt_type(var r, c.ty)
+            NsyDcConst(NsyConst { is_pub: c.is_pub,
+                name: c.name,
+                ty: ty,
+                value: rewrite_expr(var r, c.value),
+                span: c.span })
+        NsyDcStatic(s)         => NsyDcStatic(s)
+        NsyDcWhen(c)           => NsyDcWhen(rewrite_expr(var r, c))
+        NsyDcStmt(s)           => NsyDcStmt(rewrite_stmt(var r, s))
+        NsyDcError             => NsyDcError
+    r.rewrite_decl(NsyDecl { kind: kind, span: decl.span })
+
+// Rewrite a whole file, post-order.
+//
+// ```novo
+// use nsytoken
+// use nsyast
+// use nsyparse
+// use nsyvisit
+//
+// struct Count
+//     var seen: Int
+//
+// impl nsyvisit.NsyRewriter[] for Count
+//     fn rewrite_expr(var self, value: NsyExpr) -> NsyExpr
+//         self.seen = self.seen + 1
+//         value
+//
+// fn main() [io]
+//     let r = nsyparse.parse(nsytoken.source("fn a() -> Int\n    1 + 2\n"))
+//     var c = Count { seen: 0 }
+//     let tree = nsyvisit.rewrite_tree(var c, r.tree)
+//     println("${c.seen} ${list.len(tree.decls)}")
+// ```
+pub fn rewrite_tree<R: NsyRewriter[e]>(var r: R, tree: NsyTree) -> NsyTree [e]
+    var decls: [NsyDecl] = []
+    for d in tree.decls
+        let x = rewrite_decl(var r, d)
+        list.push(decls, x)
+    NsyTree { decls: decls, span: tree.span }

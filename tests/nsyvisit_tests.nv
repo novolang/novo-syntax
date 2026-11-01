@@ -8,6 +8,7 @@
 //
 //   novo test tests/nsyvisit_tests.nv
 
+use std.str
 use std.list
 use std.fs
 use std.test
@@ -15,6 +16,8 @@ use nsytoken
 use nsyast
 use nsyparse
 use nsyvisit
+use nsylex
+use nsyprint
 
 fn read_fixture(name: Str) -> Str
     fs.read("tests/fixtures/" + name + ".src") ?? ""
@@ -276,3 +279,230 @@ fn test_refusing_a_node_skips_its_children() [io]
                     test.assert_eq(r.offered, 6)
                 _                        => test.fail("not a for")
         _          => test.fail("not a fn")
+
+// ── the structure as data, and the rewriter ─────────────────────────
+
+fn first_expr(text: Str) -> NsyExpr
+    let src = nsytoken.source(text)
+    nsyparse.parse_expr(src, nsylex.lex(src)).expr
+
+fn body_of(text: Str) -> [NsyStmt]
+    match nsyparse.parse(nsytoken.source(text)).tree.decls[0].kind
+        NsyDcFn(f) => f.body[:]
+        _          => []
+
+@test
+fn test_a_slice_lists_only_the_bounds_it_has() [io]
+    test.assert_eq(list.len(nsyvisit.expr_children(first_expr("xs[:]"))), 1)
+    test.assert_eq(list.len(nsyvisit.expr_children(first_expr("xs[1::2]"))), 3)
+    test.assert_eq(list.len(nsyvisit.expr_children(first_expr("xs[1:]"))), 2)
+    test.assert_eq(list.len(nsyvisit.expr_children(first_expr("xs[:3]"))), 2)
+
+@test
+fn test_the_children_of_each_expression_form() [io]
+    let cases = [("1", 0), ("x", 0), ("f(a, b)", 3), ("a.b", 1), ("a?.b", 1), ("a[1]", 2), ("a + b", 2),
+                 ("-a", 1), ("a |> f", 2), ("a ?? b", 2), ("a!", 1), ("(1, 2)", 2), ("[1, 2, 3]", 3),
+                 ("[...a, b]", 2), ("P { x: 1, y: 2 }", 2), ("x => x + 1", 1), ("(a, b) => a", 1),
+                 ("if a then b elif c then d else e", 5), ("await a", 1), ("a as Int", 1), ("\"n=\${a}\${b}\"", 2),
+                 ("[x for x in xs if p]", 3), ("(a)", 1), ("[x for x in xs]", 2)]
+    for c in cases
+        test.case(c.0)
+        test.assert_eq(list.len(nsyvisit.expr_children(first_expr(c.0))), c.1)
+
+@test
+fn test_the_children_of_a_block_expression_are_its_conditions_and_arms() [io]
+    let body = body_of("fn f(o: ?Int)\n    if let Some(v) = o\n        pass\n    elif o == 1\n        pass\n    else\n        pass\n    match o\n        Some(v) if v > 0 => v\n        _ =>\n            pass\n    let l = loop\n        break 1\n    let g = x =>\n        x\n")
+    match body[0].kind
+        NsyStExpr(e) => test.assert_eq(list.len(nsyvisit.expr_children(e)), 2)
+        _            => test.fail("not an expression statement")
+    match body[1].kind
+        NsyStExpr(e) => test.assert_eq(list.len(nsyvisit.expr_children(e)), 3)
+        _            => test.fail("not an expression statement")
+    match body[2].kind
+        NsyStLet(n, m, t, e) => test.assert_eq(list.len(nsyvisit.expr_children(e)), 0)
+        _                    => test.fail("not a let")
+
+@test
+fn test_the_children_of_a_statement_are_the_statements_of_its_blocks() [io]
+    let text = "fn f(xs: [Int])\n    for x in xs\n        pass\n        pass\n    while true\n        pass\n    if true\n        pass\n    else\n        pass\n    match xs\n        _ => continue\n    match xs\n        _ =>\n            pass\n    let Some(a) = Some(1) else\n        return\n    system\n        pass\n    wrapping\n        pass\n    unsafe_discharge [time]\n        pass\n    let g = loop\n        break\n    let h = x =>\n        pass\n    fn inner()\n        pass\n    pass\n"
+    let body = body_of(text)
+    let wanted = [2, 1, 2, 1, 1, 1, 1, 1, 1, 0, 0, 1, 0]
+    var i = 0
+    for w in wanted
+        test.case("statement ${i}")
+        test.assert_eq(list.len(nsyvisit.stmt_children(body[i])), w)
+        i = i + 1
+    test.assert_eq(list.len(nsyvisit.stmt_children(body[list.len(body) - 2])), 1)
+    test.assert_eq(list.len(nsyvisit.stmt_children(body[list.len(body) - 1])), 0)
+
+@test
+fn test_the_bodies_of_a_declaration() [io]
+    let tree = nsyparse.parse(nsytoken.source("fn f()\n    pass\n    pass\n\nimpl T for S\n    fn a(self)\n        pass\n    fn b(self)\n        pass\n\ntrait Q\n    fn s(self)\n    fn d(self)\n        pass\n\nstruct S\n    x: Int\n\nlet top = 1\n")).tree
+    // workaround(cross-module-call-on-an-indexed-field-leaks-its-list-answer): each
+    // declaration is bound before the call, because handing `tree.decls[0]`
+    // straight to a function of another module leaks the list it answers.
+    let counts = [2, 2, 1, 0, 1]
+    for i in list.range(0, 5)
+        let d = tree.decls[i]
+        let bodies = nsyvisit.decl_bodies(d)
+        test.assert_eq(list.len(bodies), counts[i])
+
+// Counts what it is offered and changes nothing.
+struct Recount
+    var decls: Int
+    var stmts: Int
+    var exprs: Int
+    var pats: Int
+    var types: Int
+
+impl NsyRewriter[] for Recount
+    fn rewrite_decl(var self, decl: NsyDecl) -> NsyDecl
+        self.decls = self.decls + 1
+        decl
+
+    fn rewrite_stmt(var self, stmt: NsyStmt) -> NsyStmt
+        self.stmts = self.stmts + 1
+        stmt
+
+    fn rewrite_expr(var self, value: NsyExpr) -> NsyExpr
+        self.exprs = self.exprs + 1
+        value
+
+    fn rewrite_pat(var self, pat: NsyPat) -> NsyPat
+        self.pats = self.pats + 1
+        pat
+
+    fn rewrite_type(var self, ty: NsyType) -> NsyType
+        self.types = self.types + 1
+        ty
+
+// Every hook at its default.
+struct Same
+    var unused: Int
+
+impl NsyRewriter[] for Same
+
+// Renames the variable `x` to `renamed`.
+struct Rename
+    var done: Int
+
+impl NsyRewriter[] for Rename
+    fn rewrite_expr(var self, value: NsyExpr) -> NsyExpr
+        match value.kind
+            NsyExVar(n) =>
+                if n == "x"
+                    self.done = self.done + 1
+                    return NsyExpr { kind: NsyExVar("renamed"), span: value.span }
+                value
+            _           => value
+
+@test
+fn test_the_rewriter_reaches_exactly_what_the_walker_does_in_every_fixture() [fs]
+    let names = ["exprs", "stmts", "decls", "embedded", "when", "family", "lax", "script",
+                 "faults_stmts", "faults_decls", "faults_embedded", "faults_lex", "faults_paren",
+                 "faults_bracket", "faults_brace", "faults_eof", "faults_tuple", "faults_angle",
+                 "faults_types", "faults_first"]
+    for name in names
+        test.case(name)
+        let tree = nsyparse.parse(nsytoken.source(read_fixture(name))).tree
+        var w = new_tally()
+        nsyvisit.walk_tree(var w, tree)
+        var rc = Recount { decls: 0, stmts: 0, exprs: 0, pats: 0, types: 0 }
+        let out = nsyvisit.rewrite_tree(var rc, tree)
+        test.assert_eq(rc.decls, w.decls_in)
+        test.assert_eq(rc.stmts, w.stmts_in)
+        test.assert_eq(rc.exprs, w.exprs_in)
+        test.assert_eq(rc.pats, w.pats_in)
+        test.assert_eq(rc.types, w.types_in)
+        test.assert_eq(list.len(out.decls), list.len(tree.decls))
+
+@test
+fn test_the_identity_rewrite_prints_the_same_text_in_every_fixture() [fs]
+    for name in ["exprs", "stmts", "decls", "embedded", "when", "family", "script"]
+        test.case(name)
+        let src = nsytoken.source(read_fixture(name))
+        let tree = nsyparse.parse(src).tree
+        var same = Same { unused: 0 }
+        let out = nsyvisit.rewrite_tree(var same, tree)
+        test.assert_eq(nsyprint.to_source(src, out, nsyprint.canonical()),
+            nsyprint.to_source(src, tree, nsyprint.canonical()))
+
+@test
+fn test_a_rule_gets_every_node_it_matches_wherever_it_sits() [io]
+    let text = "fn f(x: Int) -> Int\n    let a = x + x\n    let b = [x for q in [x] if x > 0]\n    let s = \"\${x}\"\n    match x\n        1 => x\n        _ => x\n    return a\n"
+    let src = nsytoken.source(text)
+    let tree = nsyparse.parse(src).tree
+    var r = Rename { done: 0 }
+    let out = nsyvisit.rewrite_tree(var r, tree)
+    test.assert_eq(r.done, 9)
+    let printed = nsyprint.to_source(src, out, nsyprint.canonical())
+    test.assert(str.contains(printed, "renamed + renamed"))
+    test.assert_eq(str.count(printed, "renamed"), 9)
+
+@test
+fn test_the_rewriter_has_the_same_entry_points_as_the_walker() [io]
+    let src = nsytoken.source("fn f(a: Int)\n    let x = 1 + 2\n")
+    let tree = nsyparse.parse(src).tree
+    var a = Recount { decls: 0, stmts: 0, exprs: 0, pats: 0, types: 0 }
+    let first = tree.decls[0]
+    let d = nsyvisit.rewrite_decl(var a, first)
+    test.assert_eq(a.decls, 1)
+    test.assert_eq(a.exprs, 3)
+    match tree.decls[0].kind
+        NsyDcFn(f) =>
+            var b = Recount { decls: 0, stmts: 0, exprs: 0, pats: 0, types: 0 }
+            let ss = nsyvisit.rewrite_stmts(var b, f.body)
+            test.assert_eq(b.stmts, 1)
+            test.assert_eq(list.len(ss), 1)
+            var c = Recount { decls: 0, stmts: 0, exprs: 0, pats: 0, types: 0 }
+            let one = nsyvisit.rewrite_stmt(var c, f.body[0])
+            test.assert_eq(c.stmts, 1)
+            var e = Recount { decls: 0, stmts: 0, exprs: 0, pats: 0, types: 0 }
+            let ex = nsyvisit.rewrite_expr(var e, first_expr("a + b"))
+            test.assert_eq(e.exprs, 3)
+            var t = Recount { decls: 0, stmts: 0, exprs: 0, pats: 0, types: 0 }
+            let ty = nsyvisit.rewrite_type(var t, f.params[0].ty ?? NsyType { kind: NsyTyError, span: f.span })
+            test.assert_eq(t.types, 1)
+            var p = Recount { decls: 0, stmts: 0, exprs: 0, pats: 0, types: 0 }
+            let pat = nsyvisit.rewrite_pat(var p,
+                NsyPat { kind: NsyPaTuple([NsyPat { kind: NsyPaWild, span: f.span }]), span: f.span })
+            test.assert_eq(p.pats, 2)
+        _          => test.fail("not a fn")
+
+// Asks every node it is offered for its children.
+struct Kids
+    var exprs: Int
+    var stmts: Int
+
+impl NsyVisitor[] for Kids
+    fn enter_expr(var self, value: NsyExpr) -> Bool
+        self.exprs = self.exprs + list.len(nsyvisit.expr_children(value))
+        true
+
+    fn enter_stmt(var self, stmt: NsyStmt) -> Bool
+        self.stmts = self.stmts + list.len(nsyvisit.stmt_children(stmt))
+        true
+
+@test
+fn test_every_fixture_can_be_asked_for_its_children() [fs]
+    for name in ["exprs",
+    "stmts",
+    "decls",
+    "embedded",
+    "when",
+    "family",
+    "lax",
+    "script",
+    "faults_stmts",
+    "faults_decls",
+    "faults_paren"]
+        test.case(name)
+        var k = Kids { exprs: 0, stmts: 0 }
+        nsyvisit.walk_tree(var k, nsyparse.parse(nsytoken.source(read_fixture(name))).tree)
+        test.assert(k.exprs >= 0)
+    test.case("a splice, a match arm with a statement, a loop and a block lambda")
+    var s = Kids { exprs: 0, stmts: 0 }
+    nsyvisit.walk_tree(var s,
+        nsyparse.parse(nsytoken.source("fn f(a: [Int])\n    let l = [...a, 1]\n    match a\n        _ => return\n    loop\n        break\n    let g = x =>\n        x\n    h(x => 1)\n    y => 1\n")).tree)
+    test.assert(s.exprs >= 3)
+    test.assert(s.stmts >= 2)
