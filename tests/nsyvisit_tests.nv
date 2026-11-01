@@ -338,13 +338,9 @@ fn test_the_children_of_a_statement_are_the_statements_of_its_blocks() [io]
 @test
 fn test_the_bodies_of_a_declaration() [io]
     let tree = nsyparse.parse(nsytoken.source("fn f()\n    pass\n    pass\n\nimpl T for S\n    fn a(self)\n        pass\n    fn b(self)\n        pass\n\ntrait Q\n    fn s(self)\n    fn d(self)\n        pass\n\nstruct S\n    x: Int\n\nlet top = 1\n")).tree
-    // workaround(cross-module-call-on-an-indexed-field-leaks-its-list-answer): each
-    // declaration is bound before the call, because handing `tree.decls[0]`
-    // straight to a function of another module leaks the list it answers.
     let counts = [2, 2, 1, 0, 1]
     for i in list.range(0, 5)
-        let d = tree.decls[i]
-        let bodies = nsyvisit.decl_bodies(d)
+        let bodies = nsyvisit.decl_bodies(tree.decls[i])
         test.assert_eq(list.len(bodies), counts[i])
 
 // Counts what it is offered and changes nothing.

@@ -21,18 +21,6 @@ use nsyquery
 fn read_fixture(name: Str) -> Str
     fs.read("tests/fixtures/" + name + ".src") ?? ""
 
-// The span of the first declaration. The declaration is bound before it is
-// asked for its span.
-// workaround(cross-module-call-on-an-indexed-field-leaks-its-list-answer): a
-// call into another module with `tree.decls[0]` as an argument leaks.
-fn first_span(tree: NsyTree) -> NsySpan
-    let d = tree.decls[0]
-    d.span
-
-fn second_span(tree: NsyTree) -> NsySpan
-    let d = tree.decls[1]
-    d.span
-
 fn at(text: Str, needle: Str) -> Int
     str.index(text, needle) ?? 0 - 1
 
@@ -409,7 +397,7 @@ fn test_a_doc_comment_is_a_position_fact() [io]
     let src = nsytoken.source(text)
     let toks = nsylex.lex(src)
     let tree = nsyparse.parse_tokens(src, toks).tree
-    match nsyquery.doc_comment(src, toks, first_span(tree))
+    match nsyquery.doc_comment(src, toks, tree.decls[0].span)
         Some(sp) => test.assert_eq(nsyquery.doc_text(src, sp), "What it does.\nTwo lines.")
         None     => test.fail("the declaration's doc comment was not found")
 
@@ -419,7 +407,7 @@ fn test_annotations_sit_between_the_comment_and_the_declaration() [io]
     let src = nsytoken.source(text)
     let toks = nsylex.lex(src)
     let tree = nsyparse.parse_tokens(src, toks).tree
-    match nsyquery.doc_comment(src, toks, first_span(tree))
+    match nsyquery.doc_comment(src, toks, tree.decls[0].span)
         Some(sp) => test.assert_eq(nsyquery.doc_text(src, sp), "Documented.")
         None     => test.fail("the comment above the annotation was not found")
 
@@ -429,7 +417,7 @@ fn test_a_blank_line_breaks_the_attachment() [io]
     let src = nsytoken.source(text)
     let toks = nsylex.lex(src)
     let tree = nsyparse.parse_tokens(src, toks).tree
-    test.assert(nsyquery.doc_comment(src, toks, first_span(tree)) == None)
+    test.assert(nsyquery.doc_comment(src, toks, tree.decls[0].span) == None)
 
 @test
 fn test_a_comment_after_code_is_not_a_doc_comment() [io]
@@ -437,11 +425,11 @@ fn test_a_comment_after_code_is_not_a_doc_comment() [io]
     let src = nsytoken.source(text)
     let toks = nsylex.lex(src)
     let tree = nsyparse.parse_tokens(src, toks).tree
-    test.assert(nsyquery.doc_comment(src, toks, second_span(tree)) == None)
+    test.assert(nsyquery.doc_comment(src, toks, tree.decls[1].span) == None)
     test.case("and a declaration with nothing above it has none")
     let first = nsytoken.source("fn f()\n    pass\n")
     let ft = nsylex.lex(first)
-    test.assert(nsyquery.doc_comment(first, ft, first_span(nsyparse.parse_tokens(first, ft).tree)) == None)
+    test.assert(nsyquery.doc_comment(first, ft, nsyparse.parse_tokens(first, ft).tree.decls[0].span) == None)
     test.assert(nsyquery.doc_comment(first, [], NsySpan { start: 0, stop: 3 }) == None)
 
 @test
@@ -465,7 +453,7 @@ fn test_doc_examples_are_spans_of_their_contents() [io]
     let src = nsytoken.source(text)
     let toks = nsylex.lex(src)
     let tree = nsyparse.parse_tokens(src, toks).tree
-    match nsyquery.doc_comment(src, toks, first_span(tree))
+    match nsyquery.doc_comment(src, toks, tree.decls[0].span)
         Some(sp) =>
             let ex = nsyquery.doc_examples(src, sp)
             test.assert_eq(list.len(ex), 2)
@@ -480,7 +468,7 @@ fn test_an_example_that_is_not_closed_is_not_an_example() [io]
     let src = nsytoken.source(text)
     let toks = nsylex.lex(src)
     let tree = nsyparse.parse_tokens(src, toks).tree
-    match nsyquery.doc_comment(src, toks, first_span(tree))
+    match nsyquery.doc_comment(src, toks, tree.decls[0].span)
         Some(sp) => test.assert_eq(list.len(nsyquery.doc_examples(src, sp)), 0)
         None     => test.fail("no doc comment")
 
