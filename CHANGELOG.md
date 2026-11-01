@@ -1,5 +1,67 @@
 # Changelog
 
+## 0.1.0 — 2026-11-01
+
+The first release with bodies: the lexer layer. `nsytoken` and `nsylex`
+are implemented, with every line under `src/` covered by the suites in
+`tests/`. The other seven modules are not implemented; their interface
+files and tests are kept in `planned/`, outside the package, so the
+release carries no `todo()` body.
+
+### Added
+
+- `nsytoken.escape_at` and the record `NsyEscape`: the one decoder for a
+  string escape. The lexer checks a literal's escapes with it,
+  `unescape_into` applies them with it, and a printer can ask how far an
+  escape reaches. The interface had no function for this.
+- `NsyKwReadonly` and `NsyKwWrapping` in `NsyKeyword`. The compiler's
+  lexer produces both as keywords in one position each (`readonly` in
+  front of a type, `wrapping` alone on a line), and a token stream
+  without them would not match `novo parse --tokens`. `keyword_of`
+  answers `None` for both, since neither is reserved.
+- `NsyRadixOct` in `NsyRadix`, for `0o17`.
+- `NsyLexer` has six more fields (`last_binop`, `cont_pending`,
+  `cont_ends_match`, `held`, `blank_from` and `blank_to`), which the
+  compiler's lexer keeps as module state and which a lexer that stops
+  between two chunks has to carry.
+
+### Changed
+
+- `NsyLexer.at` is the offset of the first byte not yet turned into
+  tokens, which is where `carry` starts, and not the offset of the next
+  byte a feed will read. A token that touches the end of a chunk is held
+  in `carry`.
+- `NsyTkInt`'s `digits` span is the digits after the prefix, with any
+  separators inside it, since a span cannot skip them.
+- `nsytoken.faults` also finds the faults inside interpolation holes.
+- `punct_continues_line` answers true for a bare `|`, as the compiler's
+  lexer does. The interface said otherwise, and so did one assertion in
+  `tests/nsytoken_tests.nv`, which now agrees with the compiler.
+- The fixture of `test_comments_are_tokens_not_omissions` in
+  `tests/nsylex_tests.nv` expected no NEWLINE for a file that opens with
+  comment lines. The compiler emits one at the end of the first comment
+  line and one for the `#` comment line, which counts as a code line, so
+  the stream is `NEWLINE NEWLINE IDENT NEWLINE EOF`.
+- `unescape_into` reads a span that reaches past the end of the source
+  as far as the source goes.
+- A `\n` that ends a line is where its NEWLINE token sits, also in a
+  `\r\n` ending.
+
+### Known
+
+- `Vec[`, `Deque[`, `String[` and `Map[` are an identifier and a bracket
+  that touch, where the compiler's token dump has one FAMILY_OPEN token.
+  The parser joins them by their spans.
+- A blank line inside brackets is not reported as trivia, since the
+  newline there is suppressed. Comments inside brackets are.
+- `NsyFtMalformedNumber` is declared but the lexer never answers it: a
+  digit the radix lacks, or an exponent with no digits, lexes as the
+  number before it and a word after it, as the compiler's lexer does.
+- A reserved word that opens a line after a line ending in `.` is a
+  keyword here. Releases of the compiler up to 0.22.0 read it as an
+  identifier; the fix is in the novo-lang repository and ships after
+  0.22.0.
+
 ## 0.0.4 — 2026-10-25
 
 A call that passes a variable to a `var` parameter now writes the `var` marker, which the 0.21.1 compiler asks for (E2050).  The package needs Novo 0.21.1 or later.  A file that names a sibling module's type, function or constant now has the `use` line for that module (E2033, E2003).  No signature and no behaviour changed.
