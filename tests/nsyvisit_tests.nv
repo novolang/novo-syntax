@@ -1,0 +1,278 @@
+// nsyvisit_tests.nv — the walker, over the parser's fixtures.
+//
+// A visitor that counts what it enters and what it leaves must find the
+// two equal for every kind of node in every fixture, whole files and
+// broken ones: a walker that skips a form, or leaves a node it did not
+// enter, shows up here.  A second visitor leaves every hook at its
+// default, and a third prunes.
+//
+//   novo test tests/nsyvisit_tests.nv
+
+use std.list
+use std.fs
+use std.test
+use nsytoken
+use nsyast
+use nsyparse
+use nsyvisit
+
+fn read_fixture(name: Str) -> Str
+    fs.read("tests/fixtures/" + name + ".src") ?? ""
+
+// Counts every hook, and records the names it is given.
+struct Tally
+    var decls_in: Int
+    var decls_out: Int
+    var stmts_in: Int
+    var stmts_out: Int
+    var exprs_in: Int
+    var exprs_out: Int
+    var pats_in: Int
+    var pats_out: Int
+    var types_in: Int
+    var types_out: Int
+    var annots: Int
+    var lits: Int
+    var seen: [Str]
+
+fn new_tally() -> Tally
+    Tally { decls_in: 0, decls_out: 0, stmts_in: 0, stmts_out: 0, exprs_in: 0, exprs_out: 0,
+            pats_in: 0, pats_out: 0, types_in: 0, types_out: 0, annots: 0, lits: 0, seen: [] }
+
+fn role_word(role: NsyNameRole) -> Str
+    match role
+        NsyRoleDefine   => "define"
+        NsyRoleBind     => "bind"
+        NsyRoleUse      => "use"
+        NsyRoleType     => "type"
+        NsyRoleMember   => "member"
+        NsyRoleModule   => "module"
+        NsyRoleArgLabel => "label"
+
+impl NsyVisitor[] for Tally
+    fn enter_decl(var self, decl: NsyDecl) -> Bool
+        self.decls_in = self.decls_in + 1
+        true
+
+    fn leave_decl(var self, decl: NsyDecl)
+        self.decls_out = self.decls_out + 1
+
+    fn enter_stmt(var self, stmt: NsyStmt) -> Bool
+        self.stmts_in = self.stmts_in + 1
+        true
+
+    fn leave_stmt(var self, stmt: NsyStmt)
+        self.stmts_out = self.stmts_out + 1
+
+    fn enter_expr(var self, value: NsyExpr) -> Bool
+        self.exprs_in = self.exprs_in + 1
+        true
+
+    fn leave_expr(var self, value: NsyExpr)
+        self.exprs_out = self.exprs_out + 1
+
+    fn enter_pat(var self, pat: NsyPat) -> Bool
+        self.pats_in = self.pats_in + 1
+        true
+
+    fn leave_pat(var self, pat: NsyPat)
+        self.pats_out = self.pats_out + 1
+
+    fn enter_type(var self, ty: NsyType) -> Bool
+        self.types_in = self.types_in + 1
+        true
+
+    fn leave_type(var self, ty: NsyType)
+        self.types_out = self.types_out + 1
+
+    fn enter_annot(var self, annot: NsyAnnot) -> Bool
+        self.annots = self.annots + 1
+        true
+
+    fn visit_lit(var self, lit: NsyLit)
+        self.lits = self.lits + 1
+
+    fn visit_name(var self, name: Str, span: NsySpan, role: NsyNameRole)
+        list.push(self.seen, role_word(role) + ":" + name)
+
+// Every hook at its default.
+struct Bare
+    var unused: Int
+
+impl NsyVisitor[] for Bare
+
+// Refuses every declaration it is offered.
+struct Prune
+    var offered: Int
+    var inside: Int
+
+impl NsyVisitor[] for Prune
+    fn enter_decl(var self, decl: NsyDecl) -> Bool
+        self.offered = self.offered + 1
+        false
+
+    fn enter_stmt(var self, stmt: NsyStmt) -> Bool
+        self.inside = self.inside + 1
+        true
+
+// Refuses every statement, expression, pattern and type it is offered.
+struct Refuse
+    var offered: Int
+
+impl NsyVisitor[] for Refuse
+    fn enter_stmt(var self, stmt: NsyStmt) -> Bool
+        self.offered = self.offered + 1
+        false
+
+    fn enter_expr(var self, value: NsyExpr) -> Bool
+        self.offered = self.offered + 1
+        false
+
+    fn enter_pat(var self, pat: NsyPat) -> Bool
+        self.offered = self.offered + 1
+        false
+
+    fn enter_type(var self, ty: NsyType) -> Bool
+        self.offered = self.offered + 1
+        false
+
+fn tally_of(text: Str) -> Tally
+    var t = new_tally()
+    nsyvisit.walk_tree(var t, nsyparse.parse(nsytoken.source(text)).tree)
+    t
+
+fn check_balanced(t: Tally)
+    test.assert_eq(t.decls_in, t.decls_out)
+    test.assert_eq(t.stmts_in, t.stmts_out)
+    test.assert_eq(t.exprs_in, t.exprs_out)
+    test.assert_eq(t.pats_in, t.pats_out)
+    test.assert_eq(t.types_in, t.types_out)
+
+@test
+fn test_every_node_entered_is_left_in_every_fixture() [fs]
+    let names = ["exprs", "stmts", "decls", "embedded", "when", "family", "lax", "script",
+                 "faults_stmts", "faults_decls", "faults_embedded", "faults_lex", "faults_paren",
+                 "faults_bracket", "faults_brace", "faults_eof", "faults_tuple", "faults_angle",
+                 "faults_types", "faults_first"]
+    for name in names
+        let t = tally_of(read_fixture(name))
+        check_balanced(t)
+        test.assert(t.decls_in > 0)
+
+@test
+fn test_the_counts_of_a_small_function() [io]
+    let t = tally_of("fn add(a: Int, b: Int) -> Int\n    a + b\n")
+    test.assert_eq(t.decls_in, 1)
+    test.assert_eq(t.stmts_in, 1)
+    test.assert_eq(t.exprs_in, 3)
+    test.assert_eq(t.types_in, 3)
+    test.assert_eq(t.pats_in, 0)
+
+@test
+fn test_names_come_with_their_roles() [io]
+    let t = tally_of("use std.str\n\nfn f(x: Int)\n    let y = x.abs()\n    g(label: y)\n")
+    test.assert_eq(list.join(t.seen, " "),
+                   "module:std module:str define:f bind:x type:Int bind:y use:x member:abs use:g label:label use:y")
+
+@test
+fn test_patterns_and_types_name_what_they_mention() [io]
+    let t = tally_of("fn f(o: ?Point)\n    match o\n        Some(p) => p\n        _ => 0\n")
+    test.assert_eq(list.join(t.seen, " "), "define:f bind:o type:Point use:o use:Some bind:p use:p")
+
+@test
+fn test_literals_are_visited_wherever_they_stand() [io]
+    let t = tally_of("static BUF: [u8; 16] at 0x2000\nregister R at 0x40 : u32\nconst K = 1\n")
+    test.assert_eq(t.lits, 4)
+
+@test
+fn test_annotations_are_offered_with_their_arguments() [io]
+    let t = tally_of("@limits(3, REQ-1)\n@test\nfn f()\n    pass\n")
+    test.assert_eq(t.annots, 2)
+    test.assert_eq(t.lits, 1)
+
+@test
+fn test_a_visitor_that_overrides_nothing_walks_everything() [fs]
+    var b = Bare { unused: 0 }
+    for name in ["decls", "stmts"]
+        let src = nsytoken.source(read_fixture(name))
+        nsyvisit.walk_tree(var b, nsyparse.parse(src).tree)
+    test.assert_eq(b.unused, 0)
+
+@test
+fn test_refusing_a_declaration_skips_everything_under_it() [io]
+    var p = Prune { offered: 0, inside: 0 }
+    nsyvisit.walk_tree(var p, nsyparse.parse(nsytoken.source("fn a()\n    pass\n\nfn b()\n    pass\n")).tree)
+    test.assert_eq(p.offered, 2)
+    test.assert_eq(p.inside, 0)
+
+@test
+fn test_the_walkers_start_anywhere_in_the_tree() [io]
+    let src = nsytoken.source("fn f(x: Int)\n    let y = x + 1\n")
+    let tree = nsyparse.parse(src).tree
+    match tree.decls[0].kind
+        NsyDcFn(f) =>
+            var t = new_tally()
+            nsyvisit.walk_decl(var t, tree.decls[0])
+            test.assert_eq(t.decls_in, 1)
+            var s = new_tally()
+            nsyvisit.walk_stmts(var s, f.body)
+            test.assert_eq(s.stmts_in, 1)
+            match f.body[0].kind
+                NsyStLet(n, m, ty, value) =>
+                    var e = new_tally()
+                    nsyvisit.walk_expr(var e, value)
+                    test.assert_eq(e.exprs_in, 3)
+                    var one = new_tally()
+                    nsyvisit.walk_stmt(var one, f.body[0])
+                    test.assert_eq(one.stmts_in, 1)
+                _                         => test.fail("not a let")
+            match f.params[0].ty
+                Some(pt) =>
+                    var ty_tally = new_tally()
+                    nsyvisit.walk_type(var ty_tally, pt)
+                    test.assert_eq(ty_tally.types_in, 1)
+                None     => test.fail("no type")
+        _          => test.fail("not a fn")
+
+@test
+fn test_walking_one_pattern() [io]
+    let src = nsytoken.source("match x\n    Some(1) => 0\n    _ => 1\n")
+    let tree = nsyparse.parse(src).tree
+    match tree.decls[0].kind
+        NsyDcStmt(s) =>
+            match s.kind
+                NsyStExpr(e) =>
+                    match e.kind
+                        NsyExMatch(m) =>
+                            var t = new_tally()
+                            nsyvisit.walk_pat(var t, m.arms[0].pat)
+                            test.assert_eq(t.pats_in, 2)
+                        _             => test.fail("not a match")
+                _            => test.fail("not an expression")
+        _            => test.fail("not a statement")
+
+@test
+fn test_refusing_a_node_skips_its_children() [io]
+    let text = "fn f(x: Int)\n    let y = x + 1\n    match y\n        1 => 2\n        _ => 3\n    for i in xs\n        pass\n"
+    var r = Refuse { offered: 0 }
+    let tree = nsyparse.parse(nsytoken.source(text)).tree
+    match tree.decls[0].kind
+        NsyDcFn(f) =>
+            nsyvisit.walk_stmts(var r, f.body)
+            test.assert_eq(r.offered, 3)
+            match f.body[0].kind
+                NsyStLet(n, m, ty, value) =>
+                    nsyvisit.walk_expr(var r, value)
+                    test.assert_eq(r.offered, 4)
+                _                         => test.fail("not a let")
+            match f.params[0].ty
+                Some(pt) =>
+                    nsyvisit.walk_type(var r, pt)
+                    test.assert_eq(r.offered, 5)
+                None     => test.fail("no type")
+            match f.body[2].kind
+                NsyStFor(b, ty, src, bd) =>
+                    nsyvisit.walk_pat(var r, b)
+                    test.assert_eq(r.offered, 6)
+                _                        => test.fail("not a for")
+        _          => test.fail("not a fn")

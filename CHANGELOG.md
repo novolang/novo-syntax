@@ -168,6 +168,23 @@ Agreement: parsing, printing and parsing again gives the same tree, by
 accepts (19,439 files), and printing the second tree gives the first printed
 text again.
 
+### The walker (`nsyvisit`)
+
+`nsyvisit` is implemented: the trait `NsyVisitor[e]` with an enter and a leave
+hook for declarations, statements, expressions, patterns and types, an entry
+hook for annotations, `visit_lit` and `visit_name`, and the walkers
+`walk_tree`, `walk_decl`, `walk_stmts`, `walk_stmt`, `walk_expr`, `walk_pat` and
+`walk_type`. No match in it has a wildcard, so a node kind added to `nsyast` is
+a compile error there. The walk is effect polymorphic.
+
+Not in this release, and kept in `planned/src/nsyrewrite.nv.planned`: the
+`NsyRewriter` trait and its post-order `rewrite_*` functions, and
+`expr_children`, `stmt_children` and `decl_bodies`.
+
+Changed against the planned interface: `visit_name` is given the span of the
+node that carries the name, because a name is a string in the tree and has no
+span of its own.
+
 ### Known
 
 - `Vec[`, `Deque[`, `String[` and `Map[` are an identifier and a bracket

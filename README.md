@@ -10,10 +10,10 @@ and every answer is a value.
 The package is being built in layers. The lexer and the types it produces are
 in this release: `nsytoken` and `nsylex`. So are the syntax tree's types and
 the functions on them, `nsyast`; the parser, `nsyparse`; the printer,
-`nsyprint`; and a text form of the tree, `nsydump`. The visitor, name
-resolution, the per-function effect rows and the editor queries are **NOT
-IMPLEMENTED**: their declarations are kept in `planned/` and are not part of the
-package.
+`nsyprint`; the visitor, `nsyvisit`; and a text form of the tree, `nsydump`.
+Name resolution, the per-function effect rows, the editor queries, and the
+rewriter and child lists of the visitor are **NOT IMPLEMENTED**: their
+declarations are kept in `planned/` and are not part of the package.
 
 ## What it is
 
@@ -102,6 +102,7 @@ Build and test with `novo pkg build` and `novo test tests`.
 | `nsylex` | The lexer as a value. Feed it bytes and drain the tokens they completed, or lex a whole file in one call. |
 | `nsyparse` | The parser: `parse` for a source, `parse_tokens` for a stream the caller already has, `parse_expr`, `parse_type` and `parse_hole` for one construct, the faults it records, and the recovery points an editor re-parses from. |
 | `nsyprint` | The printer: `to_source` for a file, `print_tree`, `print_decl`, `print_stmt`, `print_expr`, `print_type` and `print_pat` into a `str.builder` the caller owns, and `print_signature` for a hover. |
+| `nsyvisit` | The walker: a trait `NsyVisitor[e]` whose hooks default to descending and recording nothing, and `walk_tree`, `walk_decl`, `walk_stmts`, `walk_stmt`, `walk_expr`, `walk_pat` and `walk_type`. Every identifier is reported with its role. |
 | `nsydump` | The tree as indented text in the line format of `novo parse --ast`, for tests and for comparing with the compiler. |
 | `nsyast` | The syntax tree as types, with a span on every node. It records the program as written, so `let (a, b) = e`, `if let` and `a <<= b` have nodes of their own. Beside the types: the effect words, the operator spellings and binding levels, the key an impl is filed under, and the accessors that answer one fact about any declaration. |
 
@@ -142,6 +143,14 @@ tree was parsed from, because a literal is printed from its span. A tree built
 by hand has spans that lie outside the source, and its literals are rendered from
 their values. `nsyprint.canonical` is the one style: four spaces, one blank line
 between declarations.
+
+**A tool that analyses a tree implements `nsyvisit.NsyVisitor[e]`** and overrides
+the hooks it cares about. `enter_*` answers whether to descend, so an outline
+refuses a function body and a search stops once it has its answer. The walk is
+effect polymorphic: a visitor that writes diagnostics is charged `[io]` and a
+counter is charged nothing. A name is reported with its role (`NsyRoleDefine`,
+`NsyRoleBind`, `NsyRoleUse`, `NsyRoleType`, `NsyRoleMember`, `NsyRoleModule`,
+`NsyRoleArgLabel`) and with the span of the node that carries it.
 
 ## The rules a user needs
 
@@ -195,8 +204,9 @@ between declarations.
 
 ## What is not included
 
-- **A visitor, name resolution, effect rows and editor queries.** These are
-  **NOT IMPLEMENTED**.
+- **Name resolution, effect rows and editor queries.** These are **NOT
+  IMPLEMENTED**. Nor is the rewriter that maps a tree, nor the functions that
+  list a node's children; the walker is the way to traverse.
 - **Comments in the printed text.** Comments and blank-line runs are tokens, and
   the printer takes the tree alone, so a comment does not survive being printed.
   Printing a file for any purpose that must keep its comments is not what this
@@ -241,6 +251,7 @@ novo test tests/nsylex_edge_tests.nv     # numbers, strings, comments, faults, p
 novo test tests/nsyast_tests.nv          # the tree's functions, over values built by hand
 novo test tests/nsyparse_tests.nv        # the parser, against fixtures with golden trees
 novo test tests/nsyprint_tests.nv        # the printer, by round trip over the same fixtures
+novo test tests/nsyvisit_tests.nv        # the walker: entries match leaves, roles, pruning
 ```
 
 The vectors in the first and third suites are the reference front end's own. The

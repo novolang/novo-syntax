@@ -1,0 +1,680 @@
+// nsyvisit.nv — walking the tree.
+//
+// A TRAIT, NOT A STRUCT OF FN FIELDS.  A struct of function fields is a
+// value holding function pointers, and at `@tier(embedded)` a lambda that
+// becomes a value is refused, so the shape survives only if every field is
+// filled with a named function and nothing in the type says so.  A trait
+// has no value: each impl's methods are named functions, bound statically
+// at the call.
+//
+// The trait also buys an EFFECT PARAMETER.  `NsyVisitor[e]` and
+// `walk_tree<V: NsyVisitor[e]>(v, tree) [e]` make the walk effect
+// polymorphic: it is written once, here, at `[]`, and costs whatever the
+// visitor costs.  A visitor that writes diagnostics is `[io]` and pays
+// `[io]`; a counter is `[]` and pays nothing.
+//
+// THE ACCUMULATOR IS `var self`.  A separate fold threading a value would
+// need a type parameter; the fold is the visitor, and whatever a fold would
+// carry, an impl carries in its own fields.
+//
+// EVERY MATCH IN HERE HAS NO WILDCARD, which is why the recursion is in one
+// module.  Written by hand at each pass, this recursion ends in a catch-all,
+// and the catch-all is where a walker quietly stops at a form it forgot and
+// answers for a smaller program than the one it was given.  The compiler
+// paid for that exactly here: a call written inside a `"${…}"` hole reached
+// no walker at all.  Adding a node kind to `nsyast` is a compile error at
+// this one site.
+//
+// NOT HERE: the rewriter that maps a tree, and the functions that list a
+// node's children.  The walker is the way to traverse.
+
+use nsytoken
+use nsyast
+
+// What an identifier occurrence IS, where it occurs.  The role separates
+// "rename this variable" from "rename every variable with this name": a
+// reference and a definition are the same bytes and different facts.
+pub enum NsyNameRole
+    // The name a declaration introduces.
+    NsyRoleDefine
+    // A `let`, `var`, parameter or pattern binding.
+    NsyRoleBind
+    // A use of a name in expression or pattern position.
+    NsyRoleUse
+    // A name in type position.
+    NsyRoleType
+    // A field or method after a `.`, a field in a pattern or a literal.
+    NsyRoleMember
+    // A segment of a `use` path.
+    NsyRoleModule
+    // A label at a call site: the `x` in `f(x: 1)`.
+    NsyRoleArgLabel
+
+// The visitor.  Override the nodes you care about; the defaults descend
+// into everything and record nothing.
+//
+// `enter_*` answers whether to descend.  Answering `false` prunes the
+// subtree, which is what an outline does at a function body and what a
+// query that has already found its answer does everywhere.  `leave_*` is
+// called after the children of a node that was entered.
+pub trait NsyVisitor[e]
+    // Before a declaration; `false` skips it and everything under it.
+    fn enter_decl(var self, decl: NsyDecl) -> Bool [e]
+        let _ = decl
+        true
+
+    // After a declaration and everything under it.
+    fn leave_decl(var self, decl: NsyDecl) [e]
+        let _ = decl
+        pass
+
+    // Before a statement.
+    fn enter_stmt(var self, stmt: NsyStmt) -> Bool [e]
+        let _ = stmt
+        true
+
+    // After a statement.
+    fn leave_stmt(var self, stmt: NsyStmt) [e]
+        let _ = stmt
+        pass
+
+    // Before an expression.
+    fn enter_expr(var self, value: NsyExpr) -> Bool [e]
+        let _ = value
+        true
+
+    // After an expression.
+    fn leave_expr(var self, value: NsyExpr) [e]
+        let _ = value
+        pass
+
+    // Before a pattern.
+    fn enter_pat(var self, pat: NsyPat) -> Bool [e]
+        let _ = pat
+        true
+
+    // After a pattern.
+    fn leave_pat(var self, pat: NsyPat) [e]
+        let _ = pat
+        pass
+
+    // Before a written type.
+    fn enter_type(var self, ty: NsyType) -> Bool [e]
+        let _ = ty
+        true
+
+    // After a written type.
+    fn leave_type(var self, ty: NsyType) [e]
+        let _ = ty
+        pass
+
+    // Before an annotation; `false` skips its arguments.
+    fn enter_annot(var self, annot: NsyAnnot) -> Bool [e]
+        let _ = annot
+        true
+
+    // A literal node, wherever it appears: inside an expression, and also
+    // as an array's length, a register's address, a memory region's size.
+    // The last three are the ones a hand-written walker forgets, because
+    // they are the only literals that are not under an expression.
+    fn visit_lit(var self, lit: NsyLit) [e]
+        let _ = lit
+        pass
+
+    // Every identifier occurrence, with what it is doing there.  The span is
+    // that of the node that carries the name: a name is a string in the
+    // tree, and its own span is the source's to say.
+    fn visit_name(var self, name: Str, span: NsySpan, role: NsyNameRole) [e]
+        let _ = name
+        let _ = span
+        let _ = role
+        pass
+
+// Walk a whole file.
+//
+// ```novo
+// use nsytoken
+// use nsyast
+// use nsyparse
+// use nsyvisit
+//
+// struct Count
+//     var decls: Int
+//
+// impl nsyvisit.NsyVisitor[] for Count
+//     fn enter_decl(var self, decl: NsyDecl) -> Bool
+//         self.decls = self.decls + 1
+//         true
+//
+// fn main() [io]
+//     let r = nsyparse.parse(nsytoken.source("fn a()\n    pass\n"))
+//     var c = Count { decls: 0 }
+//     nsyvisit.walk_tree(var c, r.tree)
+//     println("${c.decls}")
+// ```
+pub fn walk_tree<V: NsyVisitor[e]>(var v: V, tree: NsyTree) [e]
+    for d in tree.decls
+        walk_decl(var v, d)
+
+// ── names, literals, annotations, types ─────────────────────────────
+
+fn names<V: NsyVisitor[e]>(var v: V, ns: [Str], sp: NsySpan, role: NsyNameRole) [e]
+    for n in ns
+        v.visit_name(n, sp, role)
+
+fn annots<V: NsyVisitor[e]>(var v: V, xs: [NsyAnnot]) [e]
+    for a in xs
+        if v.enter_annot(a)
+            for g in a.args
+                match g.value
+                    NsyAvLit(l)  => v.visit_lit(l)
+                    NsyAvName(t) => v.visit_name(t, g.span, NsyRoleUse)
+
+fn effect_names<V: NsyVisitor[e]>(var v: V, eff: NsyEffects) [e]
+    for l in eff.labels
+        match l
+            NsyEffPoly(n) => v.visit_name(n, eff.span, NsyRoleUse)
+            _             => ()
+
+fn opt_type<V: NsyVisitor[e]>(var v: V, t: ?NsyType) [e]
+    match t
+        Some(x) => walk_type(var v, x)
+        None    => ()
+
+fn types<V: NsyVisitor[e]>(var v: V, ts: [NsyType]) [e]
+    for t in ts
+        walk_type(var v, t)
+
+// Walk one written type.
+pub fn walk_type<V: NsyVisitor[e]>(var v: V, ty: NsyType) [e]
+    if not v.enter_type(ty)
+        return
+    match ty.kind
+        NsyTyName(n)              => v.visit_name(n, ty.span, NsyRoleType)
+        NsyTyList(x)              => walk_type(var v, x)
+        NsyTyArray(x, len)        =>
+            walk_type(var v, x)
+            v.visit_lit(len)
+        NsyTyTuple(ps)            => types(var v, ps)
+        NsyTyOpt(x)               => walk_type(var v, x)
+        NsyTyGeneric(n, args)     =>
+            v.visit_name(n, ty.span, NsyRoleType)
+            types(var v, args)
+        NsyTyFamily(h, args, cap) =>
+            v.visit_name(h, ty.span, NsyRoleType)
+            types(var v, args)
+            walk_expr(var v, cap)
+        NsyTyFn(ps, ret, eff)     =>
+            types(var v, ps)
+            walk_type(var v, ret)
+            effect_names(var v, eff)
+        NsyTyWeak(x)              => walk_type(var v, x)
+        NsyTyDyn(x)               => walk_type(var v, x)
+        NsyTyPtr(x, c)            => walk_type(var v, x)
+        NsyTyParen(x)             => walk_type(var v, x)
+        NsyTyError                => ()
+    v.leave_type(ty)
+
+// ── patterns ────────────────────────────────────────────────────────
+
+fn pats<V: NsyVisitor[e]>(var v: V, ps: [NsyPat]) [e]
+    for q in ps
+        walk_pat(var v, q)
+
+// Walk one pattern.
+pub fn walk_pat<V: NsyVisitor[e]>(var v: V, pat: NsyPat) [e]
+    if not v.enter_pat(pat)
+        return
+    match pat.kind
+        NsyPaWild                       => ()
+        NsyPaLit(l, neg)                => v.visit_lit(l)
+        NsyPaVar(n)                     => v.visit_name(n, pat.span, NsyRoleBind)
+        NsyPaEnum(n, args, parens)      =>
+            v.visit_name(n, pat.span, NsyRoleUse)
+            pats(var v, args)
+        NsyPaStruct(n, fs, rest)        =>
+            v.visit_name(n, pat.span, NsyRoleUse)
+            for f in fs
+                v.visit_name(f.name, f.span, NsyRoleMember)
+                match f.pat
+                    Some(q) => walk_pat(var v, q)
+                    None    => ()
+        NsyPaRange(lo, ln, hi, hn, inc) =>
+            v.visit_lit(lo)
+            v.visit_lit(hi)
+        NsyPaTuple(ps)                  => pats(var v, ps)
+        NsyPaList(ps)                   => pats(var v, ps)
+        NsyPaAs(q, n)                   =>
+            walk_pat(var v, q)
+            v.visit_name(n, pat.span, NsyRoleBind)
+        NsyPaOr(ps)                     => pats(var v, ps)
+        NsyPaCons(hs, rest)             =>
+            pats(var v, hs)
+            v.visit_name(rest, pat.span, NsyRoleBind)
+        NsyPaError                      => ()
+    v.leave_pat(pat)
+
+// ── expressions ─────────────────────────────────────────────────────
+
+fn exprs<V: NsyVisitor[e]>(var v: V, es: [NsyExpr]) [e]
+    for x in es
+        walk_expr(var v, x)
+
+fn opt_expr<V: NsyVisitor[e]>(var v: V, x: ?NsyExpr) [e]
+    match x
+        Some(y) => walk_expr(var v, y)
+        None    => ()
+
+fn cond<V: NsyVisitor[e]>(var v: V, c: NsyCondition) [e]
+    match c
+        NsyCondExpr(x)         => walk_expr(var v, x)
+        NsyCondBind(isv, p, s) =>
+            walk_pat(var v, p)
+            walk_expr(var v, s)
+
+// Walk one expression.
+pub fn walk_expr<V: NsyVisitor[e]>(var v: V, value: NsyExpr) [e]
+    if not v.enter_expr(value)
+        return
+    match value.kind
+        NsyExLit(l)               => v.visit_lit(l)
+        NsyExVar(n)               => v.visit_name(n, value.span, NsyRoleUse)
+        NsyExCall(c, args)        =>
+            walk_expr(var v, c)
+            for a in args
+                match a.label
+                    Some(l) => v.visit_name(l, a.span, NsyRoleArgLabel)
+                    None    => ()
+                walk_expr(var v, a.value)
+        NsyExField(r, n)          =>
+            walk_expr(var v, r)
+            v.visit_name(n, value.span, NsyRoleMember)
+        NsyExSafeField(r, n)      =>
+            walk_expr(var v, r)
+            v.visit_name(n, value.span, NsyRoleMember)
+        NsyExIndex(r, i)          =>
+            walk_expr(var v, r)
+            walk_expr(var v, i)
+        NsyExSlice(r, lo, hi, st) =>
+            walk_expr(var v, r)
+            opt_expr(var v, lo)
+            opt_expr(var v, hi)
+            opt_expr(var v, st)
+        NsyExBinop(op, l, r)      =>
+            walk_expr(var v, l)
+            walk_expr(var v, r)
+        NsyExUnop(op, x)          => walk_expr(var v, x)
+        NsyExPipe(l, r)           =>
+            walk_expr(var v, l)
+            walk_expr(var v, r)
+        NsyExNullCoalesce(l, r)   =>
+            walk_expr(var v, l)
+            walk_expr(var v, r)
+        NsyExBang(x)              => walk_expr(var v, x)
+        NsyExTuple(ps)            => exprs(var v, ps)
+        NsyExList(ps)             => exprs(var v, ps)
+        NsyExSplice(x)            => walk_expr(var v, x)
+        NsyExStruct(n, fs)        =>
+            v.visit_name(n, value.span, NsyRoleType)
+            for f in fs
+                v.visit_name(f.name, f.span, NsyRoleMember)
+                walk_expr(var v, f.value)
+        NsyExLambda(lam)          =>
+            names(var v, lam.params, lam.span, NsyRoleBind)
+            match lam.body
+                NsyLbExpr(x)  => walk_expr(var v, x)
+                NsyLbBlock(b) => walk_stmts(var v, b)
+        NsyExTernary(t)           =>
+            walk_expr(var v, t.cond)
+            walk_expr(var v, t.then_value)
+            for a in t.elifs
+                walk_expr(var v, a.cond)
+                walk_expr(var v, a.value)
+            walk_expr(var v, t.else_value)
+        NsyExIf(n)                =>
+            cond(var v, n.cond)
+            walk_stmts(var v, n.then_body)
+            for b in n.branches
+                match b.cond
+                    Some(c) => cond(var v, c)
+                    None    => ()
+                walk_stmts(var v, b.body)
+        NsyExMatch(n)             =>
+            walk_expr(var v, n.subject)
+            for a in n.arms
+                walk_pat(var v, a.pat)
+                opt_expr(var v, a.guard)
+                match a.body
+                    NsyAbExpr(x)  => walk_expr(var v, x)
+                    NsyAbBlock(b) => walk_stmts(var v, b)
+                    NsyAbStmt(s)  => walk_stmt(var v, s)
+        NsyExAwait(x)             => walk_expr(var v, x)
+        NsyExLoop(b)              => walk_stmts(var v, b)
+        NsyExCast(x, t)           =>
+            walk_expr(var v, x)
+            walk_type(var v, t)
+        NsyExInterp(parts, form)  =>
+            for q in parts
+                match q
+                    NsyIpLit(t, sp)       => ()
+                    NsyIpExpr(x, fmt, sp) => walk_expr(var v, x)
+        NsyExListComp(c)          =>
+            walk_expr(var v, c.elem)
+            walk_pat(var v, c.binder)
+            walk_expr(var v, c.source)
+            opt_expr(var v, c.filter)
+        NsyExParen(x)             => walk_expr(var v, x)
+        NsyExError                => ()
+    v.leave_expr(value)
+
+// ── statements ──────────────────────────────────────────────────────
+
+// Walk a block of statements.
+pub fn walk_stmts<V: NsyVisitor[e]>(var v: V, body: [NsyStmt]) [e]
+    for s in body
+        walk_stmt(var v, s)
+
+// Walk one statement.
+pub fn walk_stmt<V: NsyVisitor[e]>(var v: V, stmt: NsyStmt) [e]
+    if not v.enter_stmt(stmt)
+        return
+    match stmt.kind
+        NsyStLet(n, m, t, x)           =>
+            v.visit_name(n, stmt.span, NsyRoleBind)
+            opt_type(var v, t)
+            walk_expr(var v, x)
+        NsyStVar(n, t, x)              =>
+            v.visit_name(n, stmt.span, NsyRoleBind)
+            opt_type(var v, t)
+            walk_expr(var v, x)
+        NsyStLetTuple(isv, ps, x)      =>
+            pats(var v, ps)
+            walk_expr(var v, x)
+        NsyStLetElse(isv, p, x, b, il) =>
+            walk_pat(var v, p)
+            walk_expr(var v, x)
+            walk_stmts(var v, b)
+        NsyStAssign(t, op, x)          =>
+            walk_expr(var v, t)
+            walk_expr(var v, x)
+        NsyStExpr(x)                   => walk_expr(var v, x)
+        NsyStFor(b, t, src, bd)        =>
+            walk_pat(var v, b)
+            opt_type(var v, t)
+            walk_expr(var v, src)
+            walk_stmts(var v, bd)
+        NsyStWhile(c, bd)              =>
+            walk_expr(var v, c)
+            walk_stmts(var v, bd)
+        NsyStReturn(x)                 => opt_expr(var v, x)
+        NsyStBreak(x)                  => opt_expr(var v, x)
+        NsyStContinue                  => ()
+        NsyStDecl(d)                   => walk_decl(var v, d)
+        NsyStPass                      => ()
+        NsyStSystem(bd)                => walk_stmts(var v, bd)
+        NsyStWrapping(bd)              => walk_stmts(var v, bd)
+        NsyStAsm(a)                    => asm_block(var v, a)
+        NsyStDischarge(eff, bd)        =>
+            effect_names(var v, eff)
+            walk_stmts(var v, bd)
+        NsyStError                     => ()
+    v.leave_stmt(stmt)
+
+fn asm_block<V: NsyVisitor[e]>(var v: V, a: NsyAsmBlock) [e]
+    for it in a.items
+        match it
+            NsyAsmIn(op)         => asm_operand(var v, op)
+            NsyAsmOut(op)        => asm_operand(var v, op)
+            NsyAsmClobber(t, sp) => ()
+
+fn asm_operand<V: NsyVisitor[e]>(var v: V, op: NsyAsmOperand) [e]
+    v.visit_name(op.name, op.span, NsyRoleBind)
+    opt_expr(var v, op.value)
+    opt_type(var v, op.ty)
+
+// ── declarations ────────────────────────────────────────────────────
+
+fn tparams<V: NsyVisitor[e]>(var v: V, ts: [NsyTypeParam]) [e]
+    for t in ts
+        v.visit_name(t.name, t.span, NsyRoleDefine)
+        for b in t.bounds
+            v.visit_name(b.name, b.span, NsyRoleType)
+            match b.binds_effect
+                Some(n) => v.visit_name(n, b.span, NsyRoleDefine)
+                None    => ()
+
+fn params<V: NsyVisitor[e]>(var v: V, ps: [NsyParam]) [e]
+    for q in ps
+        v.visit_name(q.name, q.span, NsyRoleBind)
+        opt_type(var v, q.ty)
+        opt_expr(var v, q.default)
+
+fn walk_fn<V: NsyVisitor[e]>(var v: V, f: NsyFn) [e]
+    annots(var v, f.annots)
+    v.visit_name(f.name, f.span, NsyRoleDefine)
+    tparams(var v, f.tparams)
+    params(var v, f.params)
+    opt_type(var v, f.ret)
+    effect_names(var v, f.effects)
+    walk_stmts(var v, f.body)
+
+fn variants<V: NsyVisitor[e]>(var v: V, vs: [NsyVariant]) [e]
+    for x in vs
+        v.visit_name(x.name, x.span, NsyRoleDefine)
+        variant_fields(var v, x.fields)
+
+fn variant_fields<V: NsyVisitor[e]>(var v: V, fs: [NsyVariantField]) [e]
+    for f in fs
+        v.visit_name(f.name, f.span, NsyRoleMember)
+        walk_type(var v, f.ty)
+
+fn walk_register<V: NsyVisitor[e]>(var v: V, r: NsyRegister) [e]
+    v.visit_name(r.name, r.span, NsyRoleDefine)
+    v.visit_lit(r.addr)
+    match r.count
+        Some(c) => v.visit_lit(c)
+        None    => ()
+    match r.stride
+        Some(c) => v.visit_lit(c)
+        None    => ()
+    for f in r.fields
+        v.visit_name(f.name, f.span, NsyRoleDefine)
+
+fn walk_peripheral<V: NsyVisitor[e]>(var v: V, p: NsyPeripheral) [e]
+    v.visit_name(p.name, p.span, NsyRoleDefine)
+    v.visit_lit(p.base)
+    for r in p.registers
+        walk_register(var v, r)
+
+fn size<V: NsyVisitor[e]>(var v: V, s: NsySize) [e]
+    v.visit_lit(s.lit)
+
+fn walk_map<V: NsyVisitor[e]>(var v: V, m: NsyMemoryMap) [e]
+    v.visit_name(m.name, m.span, NsyRoleDefine)
+    for it in m.items
+        match it.kind
+            NsyMiRegion(n, base, sz)      =>
+                v.visit_name(n, it.span, NsyRoleDefine)
+                v.visit_lit(base)
+                size(var v, sz)
+            NsyMiEntry(s)                 => v.visit_name(s, it.span, NsyRoleUse)
+            NsyMiSection(n, region, tail) =>
+                v.visit_name(n, it.span, NsyRoleDefine)
+                v.visit_name(region, it.span, NsyRoleUse)
+                section_tail(var v, tail, it.span)
+
+fn section_tail<V: NsyVisitor[e]>(var v: V, tail: NsySectionTail, sp: NsySpan) [e]
+    match tail
+        NsyStNone      => ()
+        NsyStLoadTo(t) => v.visit_name(t, sp, NsyRoleUse)
+        NsyStPadTo(sz) => size(var v, sz)
+        NsyStWords(ws) =>
+            for x in ws
+                v.visit_lit(x)
+
+fn walk_board<V: NsyVisitor[e]>(var v: V, b: NsyBsp) [e]
+    v.visit_name(b.name, b.span, NsyRoleDefine)
+    for m in b.members
+        match m.kind
+            NsyBmText(k, t)      => ()
+            NsyBmNumber(k, x)    => v.visit_lit(x)
+            NsyBmIrq(n, x, als)  =>
+                v.visit_name(n, m.span, NsyRoleDefine)
+                v.visit_lit(x)
+                names(var v, als, m.span, NsyRoleDefine)
+            NsyBmBlock(k, lines) =>
+                for l in lines
+                    v.visit_name(l.name, l.span, NsyRoleDefine)
+                    for word in l.words
+                        match word
+                            NsyBwName(t)   => v.visit_name(t, l.span, NsyRoleUse)
+                            NsyBwNumber(x) => v.visit_lit(x)
+                            NsyBwText(t)   => ()
+            NsyBmMemoryMap(mm)   => walk_map(var v, mm)
+            NsyBmPeripheral(p)   => walk_peripheral(var v, p)
+
+fn walk_vector_table<V: NsyVisitor[e]>(var v: V, vt: NsyVectorTable) [e]
+    match vt.addr
+        Some(a) => v.visit_lit(a)
+        None    => ()
+    for s in vt.slots
+        v.visit_name(s.name, s.span, NsyRoleMember)
+        v.visit_name(s.symbol, s.span, NsyRoleUse)
+    match vt.irqs
+        NsyIrqFromBsp(ns, n) =>
+            v.visit_name(ns, vt.span, NsyRoleModule)
+            v.visit_name(n, vt.span, NsyRoleUse)
+        NsyIrqInline(ss)     =>
+            for s in ss
+                v.visit_name(s.name, s.span, NsyRoleDefine)
+                v.visit_lit(s.vector)
+        NsyIrqNone           => ()
+
+fn walk_trait<V: NsyVisitor[e]>(var v: V, t: NsyTrait) [e]
+    annots(var v, t.annots)
+    v.visit_name(t.name, t.span, NsyRoleDefine)
+    tparams(var v, t.tparams)
+    names(var v, t.effect_params, t.span, NsyRoleDefine)
+    names(var v, t.bounds, t.span, NsyRoleType)
+    for a in t.assoc_types
+        v.visit_name(a.name, a.span, NsyRoleDefine)
+        opt_type(var v, a.default)
+    for m in t.members
+        match m
+            NsyTmSig(sg)    =>
+                v.visit_name(sg.name, sg.span, NsyRoleDefine)
+                tparams(var v, sg.tparams)
+                params(var v, sg.params)
+                opt_type(var v, sg.ret)
+                effect_names(var v, sg.effects)
+            NsyTmDefault(f) => walk_fn(var v, f)
+
+fn walk_impl<V: NsyVisitor[e]>(var v: V, im: NsyImpl) [e]
+    if im.trait_name != ""
+        v.visit_name(im.trait_name, im.span, NsyRoleType)
+    types(var v, im.trait_args)
+    effect_names(var v, im.effects)
+    walk_type(var v, im.target)
+    for a in im.assoc_types
+        v.visit_name(a.name, a.span, NsyRoleDefine)
+        walk_type(var v, a.ty)
+    for f in im.fns
+        walk_fn(var v, f)
+
+fn walk_use<V: NsyVisitor[e]>(var v: V, u: NsyUse) [e]
+    names(var v, u.path, u.span, NsyRoleModule)
+    match u.names
+        Some(ns) =>
+            for n in ns
+                v.visit_name(n.name, n.span, NsyRoleUse)
+                match n.rename
+                    Some(r) => v.visit_name(r, n.span, NsyRoleDefine)
+                    None    => ()
+        None     => ()
+    match u.bind_as
+        Some(a) => v.visit_name(a, u.span, NsyRoleDefine)
+        None    => ()
+
+fn walk_prompt<V: NsyVisitor[e]>(var v: V, p: NsyPrompt) [e]
+    v.visit_name(p.name, p.span, NsyRoleDefine)
+    params(var v, p.params)
+    match p.base
+        Some(b) => v.visit_name(b, p.span, NsyRoleUse)
+        None    => ()
+    for it in p.items
+        match it.kind
+            NsyPiAppend(t)      => ()
+            NsyPiOverride(n, x) =>
+                v.visit_name(n, it.span, NsyRoleUse)
+                walk_expr(var v, x)
+
+// Walk one declaration.
+pub fn walk_decl<V: NsyVisitor[e]>(var v: V, decl: NsyDecl) [e]
+    if not v.enter_decl(decl)
+        return
+    match decl.kind
+        NsyDcFn(f)             => walk_fn(var v, f)
+        NsyDcStruct(s)         =>
+            annots(var v, s.annots)
+            v.visit_name(s.name, s.span, NsyRoleDefine)
+            tparams(var v, s.tparams)
+            for f in s.fields
+                annots(var v, f.annots)
+                v.visit_name(f.name, f.span, NsyRoleMember)
+                walk_type(var v, f.ty)
+                opt_expr(var v, f.default)
+        NsyDcEnum(en)          =>
+            annots(var v, en.annots)
+            v.visit_name(en.name, en.span, NsyRoleDefine)
+            tparams(var v, en.tparams)
+            variants(var v, en.variants)
+        NsyDcErrorKind(ek)     =>
+            v.visit_name(ek.name, ek.span, NsyRoleDefine)
+            for x in ek.variants
+                v.visit_name(x.name, x.span, NsyRoleDefine)
+                variant_fields(var v, x.fields)
+        NsyDcStateMachine(m)   =>
+            v.visit_name(m.name, m.span, NsyRoleDefine)
+            variants(var v, m.states)
+            variants(var v, m.events)
+            for t in m.transitions
+                walk_pat(var v, t.state_pat)
+                walk_pat(var v, t.event_pat)
+                opt_expr(var v, t.guard)
+                walk_expr(var v, t.target)
+        NsyDcRegister(r)       => walk_register(var v, r)
+        NsyDcPeripheral(p)     => walk_peripheral(var v, p)
+        NsyDcPeripheralType(p) =>
+            v.visit_name(p.name, p.span, NsyRoleDefine)
+            for r in p.registers
+                walk_register(var v, r)
+        NsyDcMemoryMap(m)      => walk_map(var v, m)
+        NsyDcVectorTable(vt)   => walk_vector_table(var v, vt)
+        NsyDcBsp(b)            => walk_board(var v, b)
+        NsyDcTrait(t)          => walk_trait(var v, t)
+        NsyDcImpl(im)          => walk_impl(var v, im)
+        NsyDcUse(u)            => walk_use(var v, u)
+        NsyDcPrompt(p)         => walk_prompt(var v, p)
+        NsyDcAlias(a)          =>
+            annots(var v, a.annots)
+            v.visit_name(a.name, a.span, NsyRoleDefine)
+            tparams(var v, a.tparams)
+            walk_type(var v, a.ty)
+        NsyDcFrame(f)          =>
+            v.visit_name(f.name, f.span, NsyRoleDefine)
+            for l in f.layers
+                v.visit_name(l.name, l.span, NsyRoleType)
+        NsyDcConst(c)          =>
+            v.visit_name(c.name, c.span, NsyRoleDefine)
+            opt_type(var v, c.ty)
+            walk_expr(var v, c.value)
+        NsyDcStatic(s)         =>
+            v.visit_name(s.name, s.span, NsyRoleDefine)
+            v.visit_lit(s.size)
+            match s.addr
+                Some(a) => v.visit_lit(a)
+                None    => ()
+        NsyDcWhen(c)           => walk_expr(var v, c)
+        NsyDcStmt(s)           => walk_stmt(var v, s)
+        NsyDcError             => ()
+    v.leave_decl(decl)
