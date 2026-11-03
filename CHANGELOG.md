@@ -274,6 +274,8 @@ the layout.
   identifier; the fix is in the novo-lang repository and ships after
   0.22.0.
 
+This release requires novo 0.23.0 or later.
+
 ## 0.0.4 — 2026-10-25
 
 A call that passes a variable to a `var` parameter now writes the `var` marker, which the 0.21.1 compiler asks for (E2050).  The package needs Novo 0.21.1 or later.  A file that names a sibling module's type, function or constant now has the `use` line for that module (E2033, E2003).  No signature and no behaviour changed.
