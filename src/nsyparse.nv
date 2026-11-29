@@ -34,6 +34,7 @@
 //     declarations are checked only as far as the grammar needs to read
 //     them.
 
+use std.ascii
 use std.str
 use std.list
 use std.math
@@ -570,7 +571,7 @@ fn effect_one(var p: P) -> NsyEffectLabel
 
 fn is_upper_first(s: Str) -> Bool
     let b = str.byte_at_or(s, 0, 0)
-    b >= 'A' and b <= 'Z'
+    ascii.is_upper(b)
 
 fn mk_pat(kind: NsyPatKind, sp: NsySpan) -> NsyPat
     NsyPat { kind: kind, span: sp }

@@ -1,6 +1,6 @@
 [package]
 name        = "novo-syntax"
-version     = "0.1.0"
+version     = "0.1.1"
 description = "novo-lang's own front end as a library: the indentation-sensitive lexer, the syntax tree as types, a recovering parser for the whole grammar that answers the tree as written and a list of faults, a printer whose output parses back to the same tree, a walker with a visitor trait, a rewriter and the children of a node, name resolution against a table the caller supplies, the effect row of every function, and the questions an editor asks. Tokens carry spans into source the caller holds, comments and blank lines are tokens, and a broken file still has a tree."
 
 license     = "Apache-2.0"
@@ -22,7 +22,7 @@ category    = "tooling"
 tags        = ["lexer", "parser", "ast", "formatter", "language-server", "novo-lang"]
 repository  = "https://github.com/novolang/novo-syntax"
 maintainers = ["novo-lang"]
-novo        = ">= 0.23.0"
+novo        = ">= 0.26.3"
 
 # A library: no `main`, so `novo pkg build` type-checks and
 # effect-checks every module under `src/` and writes no binary.

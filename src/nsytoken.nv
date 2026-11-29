@@ -32,28 +32,11 @@
 //
 // NO EFFECTS, and no file: a caller who has a path reads it.
 
+use std.ascii
 use std.str
 use std.list
 
 // ── helpers ─────────────────────────────────────────────────────────
-
-fn is_hex(b: Int) -> Bool
-    b >= '0' and b <= '9' or b >= 'a' and b <= 'f' or b >= 'A' and b <= 'F'
-
-fn hex_val(b: Int) -> Int
-    if b >= '0' and b <= '9'
-        return b - '0'
-    if b >= 'a' and b <= 'f'
-        return b - 'a' + 10
-    b - 'A' + 10
-
-fn hex_char(d: Int) -> Int
-    if d < 10
-        return '0' + d
-    'A' + d - 10
-
-fn is_word_start(b: Int) -> Bool
-    b >= 'a' and b <= 'z' or b >= 'A' and b <= 'Z' or b == '_'
 
 fn clamp_offset(src: NsySource, offset: Int) -> Int
     var at = offset
@@ -287,8 +270,8 @@ fn unicode_escape(text: Str, at: Int, limit: Int) -> NsyEscape
     var k = at + 3
     while k < j
         let b = str.byte_at_or(text, k, 0)
-        if is_hex(b)
-            value = value * 16 + hex_val(b)
+        if ascii.is_hex_digit(b)
+            value = value * 16 + ascii.hex_value(b)
         else
             all_hex = false
         k = k + 1
@@ -348,12 +331,12 @@ fn append_escaped_byte(buf: Int, b: Int, nxt: Int)
         str.builder_append(buf, "\\\"")
     else if b == '\\'
         str.builder_append(buf, "\\\\")
-    else if b == '$' and (nxt == '{' or is_word_start(nxt))
+    else if b == '$' and (nxt == '{' or ascii.is_ident_start(nxt))
         str.builder_append(buf, "\\$")
     else if b < 32 or b == 127
         str.builder_append(buf, "\\x")
-        str.builder_append_char(buf, hex_char(b / 16))
-        str.builder_append_char(buf, hex_char(b % 16))
+        str.builder_append_char(buf, ascii.hex_digit(b / 16, true))
+        str.builder_append_char(buf, ascii.hex_digit(b % 16, true))
     else
         str.builder_append_char(buf, b)
 
@@ -1621,8 +1604,8 @@ pub fn escape_at(text: Str, at: Int, limit: Int) -> NsyEscape
     if at + 1 >= limit
         return escape_fault(1, NsyFtUnknownEscape)
     let e = str.byte_at_or(text, at + 1, 0)
-    if e == 'x' and at + 4 <= limit and is_hex(str.byte_at_or(text, at + 2, 0)) and is_hex(str.byte_at_or(text, at + 3, 0))
-        let v = hex_val(str.byte_at_or(text, at + 2, 0)) * 16 + hex_val(str.byte_at_or(text, at + 3, 0))
+    if e == 'x' and at + 4 <= limit and ascii.is_hex_digit(str.byte_at_or(text, at + 2, 0)) and ascii.is_hex_digit(str.byte_at_or(text, at + 3, 0))
+        let v = ascii.hex_value(str.byte_at_or(text, at + 2, 0)) * 16 + ascii.hex_value(str.byte_at_or(text, at + 3, 0))
         return NsyEscape { len: 4, value: v, is_scalar: false, fault: None }
     if e == 'u'
         return unicode_escape(text, at, limit)

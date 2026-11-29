@@ -21,6 +21,7 @@
 //
 // NO EFFECTS.
 
+use std.ascii
 use std.str
 use std.list
 use nsytoken
@@ -779,16 +780,13 @@ fn is_line_comment(t: NsyToken) -> Bool
         NsyTkTrivia(tr) => tr == NsyTrLineComment or tr == NsyTrHashComment
         _               => false
 
-fn is_name_byte(b: Int) -> Bool
-    b >= 'a' and b <= 'z' or b >= 'A' and b <= 'Z' or b >= '0' and b <= '9' or b == '_'
-
 // The word the offset is in or touches, as a span, or an empty one.
 fn word_at(src: NsySource, offset: Int) -> NsySpan
     var lo = offset
     var hi = offset
-    while lo > 0 and is_name_byte(str.byte_at_or(src.text, lo - 1, 0))
+    while lo > 0 and ascii.is_ident(str.byte_at_or(src.text, lo - 1, 0))
         lo = lo - 1
-    while hi < str.len(src.text) and is_name_byte(str.byte_at_or(src.text, hi, 0))
+    while hi < str.len(src.text) and ascii.is_ident(str.byte_at_or(src.text, hi, 0))
         hi = hi + 1
     NsySpan { start: lo, stop: hi }
 

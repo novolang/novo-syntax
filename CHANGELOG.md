@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.1 — 2026-11-29
+
+### Changed
+
+- The byte classes of the lexer, the token module, the parser and the
+  query module are `ascii.is_digit`, `ascii.is_ident_start`,
+  `ascii.is_ident`, `ascii.is_hex_digit` and `ascii.is_upper`, and the
+  hex digit values and the upper-case hex digit of an escape are
+  `ascii.hex_value` and `ascii.hex_digit`.  The private helpers
+  `is_digit`, `is_letter`, `is_hex_digit`, `hex_value`, `is_hex`,
+  `hex_val`, `hex_char`, `is_word_start` and `is_name_byte` are removed.
+- No signature and no answer of any function changes.
+- The package declares `novo = ">= 0.26.3"`.
+
 ## 0.1.0 — 2026-11-01
 
 The first release with bodies. All nine layers are implemented: `nsytoken`

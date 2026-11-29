@@ -47,6 +47,7 @@
 // the caller hold the text — see the README, § Why no stream flows
 // through.
 
+use std.ascii
 use std.str
 use std.list
 use nsytoken
@@ -127,15 +128,6 @@ struct Mc
     var blank_from: Int
     var blank_to: Int
 
-fn is_digit(b: Int) -> Bool
-    b >= '0' and b <= '9'
-
-fn is_letter(b: Int) -> Bool
-    b >= 'a' and b <= 'z' or b >= 'A' and b <= 'Z' or b == '_'
-
-fn is_hex_digit(b: Int) -> Bool
-    is_digit(b) or b >= 'a' and b <= 'f' or b >= 'A' and b <= 'F'
-
 fn is_oct_digit(b: Int) -> Bool
     b >= '0' and b <= '7'
 
@@ -145,16 +137,9 @@ fn at_byte(text: Str, i: Int) -> Int
 fn top_of(xs: [Int]) -> Int
     xs[list.len(xs) - 1]
 
-fn hex_value(b: Int) -> Int
-    if is_digit(b)
-        return b - '0'
-    if b >= 'a' and b <= 'f'
-        return b - 'a' + 10
-    b - 'A' + 10
-
 fn ident_end(text: Str, start: Int) -> Int
     var j = start
-    while is_letter(at_byte(text, j)) or is_digit(at_byte(text, j))
+    while ascii.is_ident(at_byte(text, j))
         j = j + 1
     j
 
@@ -260,9 +245,9 @@ fn exp_end(text: Str, k: Int) -> Int
     let sign = at_byte(text, j)
     if sign == '+' or sign == '-'
         j = j + 1
-    if not is_digit(at_byte(text, j))
+    if not ascii.is_digit(at_byte(text, j))
         return k
-    while is_digit(at_byte(text, j))
+    while ascii.is_digit(at_byte(text, j))
         j = j + 1
     j
 
@@ -270,11 +255,11 @@ fn exp_end(text: Str, k: Int) -> Int
 // separator, so `1_000.5` is an integer, a dot and an integer.
 fn float_len(text: Str, i: Int) -> Int
     var j = i
-    while is_digit(at_byte(text, j))
+    while ascii.is_digit(at_byte(text, j))
         j = j + 1
-    if at_byte(text, j) == '.' and is_digit(at_byte(text, j + 1))
+    if at_byte(text, j) == '.' and ascii.is_digit(at_byte(text, j + 1))
         var k = j + 1
-        while is_digit(at_byte(text, k))
+        while ascii.is_digit(at_byte(text, k))
             k = k + 1
         return exp_end(text, k) - i
     let e = exp_end(text, j)
@@ -284,7 +269,7 @@ fn float_len(text: Str, i: Int) -> Int
 
 fn radix_digit(b: Int, radix: Int) -> Bool
     if radix == 16
-        return is_hex_digit(b)
+        return ascii.is_hex_digit(b)
     if radix == 8
         return is_oct_digit(b)
     b == '0' or b == '1'
@@ -304,7 +289,7 @@ fn radix_len(text: Str, i: Int, letter: Int, radix: Int) -> Int
 // Length of a decimal literal at `i`, which is at a digit.
 fn dec_len(text: Str, i: Int) -> Int
     var j = i + 1
-    while is_digit(at_byte(text, j)) or at_byte(text, j) == '_'
+    while ascii.is_digit(at_byte(text, j)) or at_byte(text, j) == '_'
         j = j + 1
     j - i
 
@@ -364,7 +349,7 @@ fn scan_radix(text: Str, i: Int, len: Int, radix: Int) -> NumHit
     while j < stop
         let b = at_byte(text, j)
         if b != '_'
-            let d = hex_value(b)
+            let d = ascii.hex_value(b)
             // Leading zeros are not significant.
             if digits > 0 or d != 0
                 if digits == 0
@@ -429,7 +414,7 @@ fn followed_by_type(text: Str, j: Int) -> Bool
     while at_byte(text, k) == ' '
         k = k + 1
     let b = at_byte(text, k)
-    k > j and (b == '[' or b >= 'A' and b <= 'Z')
+    k > j and (b == '[' or ascii.is_upper(b))
 
 // Do the spaces after `j` reach the end of the text?
 fn spaces_reach_end(text: Str, j: Int) -> Bool
@@ -652,7 +637,7 @@ fn scan_plain(m: Mc, q: Int) -> StrScan
                     None     =>
                         pass
                 i = i + esc.len
-            else if b == '$' and is_letter(at_byte(text, i + 1))
+            else if b == '$' and ascii.is_ident_start(at_byte(text, i + 1))
                 push_lit(var sc, m, run_from, i)
                 let e = ident_end(text, i + 1)
                 let span = NsySpan { start: m.base + i + 1, stop: m.base + e }
@@ -907,13 +892,13 @@ fn step_token(var m: Mc)
         return
     else if b == '\n' or b == '\r' and b1 == '\n'
         step_newline(var m, i)
-    else if is_digit(b)
+    else if ascii.is_digit(b)
         step_number(var m, i)
     else if b == '"'
         step_string(var m, i)
     else if b == '\''
         step_char(var m, i)
-    else if is_letter(b)
+    else if ascii.is_ident_start(b)
         step_word(var m, i)
     else
         step_op(var m, i)
@@ -1153,7 +1138,7 @@ fn step_line_start(var m: Mc, i: Int)
     if cont_hit
         lead = hit.kind
         lead_len = hit.len
-    else if is_letter(cb)
+    else if ascii.is_ident_start(cb)
         let e = ident_end(m.text, i)
         word = str.slice(m.text, i, e)
         lead_len = e - i
