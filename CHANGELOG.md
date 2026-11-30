@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.2 — 2026-11-30
+
+### Changed
+
+- `nsycheck` calls `list.lower_bound_by` with a lambda in `lower_bound` in place of its hand-written binary search, 8 lines.  The call runs as fast as the search (400,000 lookups over 3,000 symbols).  No signature or answer changes.
+- The package declares `novo = ">= 0.26.7"`, the release whose lambda at the call compiles to the same loop.
+
 ## 0.1.1 — 2026-11-29
 
 ### Changed

@@ -178,15 +178,7 @@ pub fn table_from(symbols: [NsySymbol], impls: [NsyImplEntry]) -> NsySigTable
 
 // The first position in `sorted` whose symbol is named `name` or later.
 fn lower_bound(table: NsySigTable, name: Str) -> Int
-    var lo = 0
-    var hi = list.len(table.sorted)
-    while lo < hi
-        let mid = (lo + hi) / 2
-        if table.symbols[table.sorted[mid]].name < name
-            lo = mid + 1
-        else
-            hi = mid
-    lo
+    list.lower_bound_by(table.sorted, i => (if table.symbols[i].name < name then -1 else 0))
 
 // Every symbol of that name, in any module, in the order they were added.
 //
