@@ -1526,14 +1526,7 @@ pub fn resolve(src: NsySource, tree: NsyTree, table: NsySigTable) -> NsyResoluti
 //         None    => println("none")
 // ```
 pub fn binding_at(res: NsyResolution, offset: Int) -> ?NsyBinding
-    var lo = 0
-    var hi = list.len(res.bindings)
-    while lo < hi
-        let mid = (lo + hi) / 2
-        if res.bindings[mid].span.start <= offset
-            lo = mid + 1
-        else
-            hi = mid
+    let lo = list.lower_bound_by(res.bindings, b => (if b.span.start <= offset then -1 else 1))
     var i = lo - 1
     while i >= 0 and i >= lo - 3
         if nsytoken.span_holds(res.bindings[i].span, offset)

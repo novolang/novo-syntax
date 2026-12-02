@@ -49,15 +49,7 @@ fn clamp_offset(src: NsySource, offset: Int) -> Int
 
 // The index of the last line that starts at or before `at`.
 fn line_index(src: NsySource, at: Int) -> Int
-    var lo = 0
-    var hi = list.len(src.line_starts) - 1
-    while lo < hi
-        let mid = (lo + hi + 1) / 2
-        if src.line_starts[mid] <= at
-            lo = mid
-        else
-            hi = mid - 1
-    lo
+    math.max(0, list.lower_bound_by(src.line_starts, s => (if s <= at then -1 else 1)) - 1)
 
 // The span of line `idx`, counting from 0, terminator excluded.
 fn line_bounds(src: NsySource, idx: Int) -> NsySpan
@@ -1561,15 +1553,7 @@ pub fn index_at(toks: [NsyToken], offset: Int) -> ?Int
     let n = list.len(toks)
     if n == 0
         return None
-    var lo = 0
-    var hi = n - 1
-    while lo < hi
-        let mid = (lo + hi + 1) / 2
-        if toks[mid].span.start <= offset
-            lo = mid
-        else
-            hi = mid - 1
-    Some(lo)
+    Some(math.max(0, list.lower_bound_by(toks, t => (if t.span.start <= offset then -1 else 1)) - 1))
 
 // ── decoding, on demand ─────────────────────────────────────────────
 
